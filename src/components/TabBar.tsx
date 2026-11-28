@@ -232,7 +232,7 @@ export function TabBar() {
                 : syncStatus === 'error'
                   ? `同步失败：${syncErr}（点击查看）`
                   : `已登录 @${syncUser}${blobProgress ? ` · ${blobProgress}` : ''}${lastSyncAt ? ` · 上次同步 ${new Date(lastSyncAt).toLocaleTimeString()}` : ''}（点击立即同步，右键打开同步设置）`
-              : '登录账号以在多端共享文献与设置'
+              : '未登录（仅本地模式）：文献与笔记仅保存在本机浏览器，不占用服务器存储与中转代理；点击登录云同步'
           }
           onClick={() => {
             if (!syncToken || syncStatus === 'error') openSettings('sync');
@@ -244,7 +244,7 @@ export function TabBar() {
           }}
         >
           {syncStatus === 'syncing' ? <span className="spinner wtab-spin" /> : <Icon name="cloud" size={14} />}
-          <span className="hide-sm">{syncToken ? (syncStatus === 'syncing' ? '同步中' : `@${syncUser}`) : '云同步'}</span>
+          <span className="hide-sm">{syncToken ? (syncStatus === 'syncing' ? '同步中' : `@${syncUser}`) : '未登录·本地'}</span>
         </button>
         {tabs.length > 0 && (
           <div className="tabbar-menu-wrap" ref={menuRef}>

@@ -1409,7 +1409,7 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
 
       <div style={{ fontWeight: 600, marginBottom: 4 }}>网页 · 电脑 · iPadOS · 安卓平板/手机 多端云同步</div>
       <div className="hint" style={{ marginBottom: 14, lineHeight: 1.6 }}>
-        在网页版、Windows 桌面客户端、iPadOS 与安卓平板/手机登录同一个账号，即可自动共享全部文献、PDF、多级分类、彩色标签、双层手写笔记、阅读进度与加密后的 API 配置。
+        当前为<strong>未登录（仅本地模式）</strong>：所有文献、PDF 与笔记仅保存在本机浏览器中，不会占用服务器存储，也无法使用服务器中转代理。登录账号后即可开启多端加密云同步与服务器代理。
       </div>
 
       <div className="field">

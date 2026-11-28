@@ -1,6 +1,7 @@
-import { effectiveProxy } from '../lib/desktop';
+import { desktop, effectiveProxy } from '../lib/desktop';
 import { proxiedUrl } from '../providers/http';
 import { getSettings } from '../store/settings';
+import { useSync } from '../store/sync';
 
 export class NetError extends Error {
   status?: number;
@@ -11,6 +12,12 @@ export class NetError extends Error {
   }
 }
 
+function isUnauthSameOriginProxy(proxyUrl: string, proxyToken: string): boolean {
+  if (desktop() || typeof location === 'undefined' || import.meta.env.DEV) return false;
+  if (useSync.getState().token || proxyToken) return false;
+  return proxyUrl.replace(/\/+$/, '') === location.origin.replace(/\/+$/, '');
+}
+
 async function explain(res: Response, url: string): Promise<NetError> {
   let detail = '';
   try {
@@ -19,7 +26,14 @@ async function explain(res: Response, url: string): Promise<NetError> {
   } catch {
     /* ignore */
   }
-  if (/proxy token/i.test(detail)) return new NetError('代理令牌不正确，请在「设置 → 跨域代理」中填写。', res.status);
+  if (/proxy token/i.test(detail)) {
+    return new NetError(
+      !useSync.getState().token
+        ? '未登录账号，无法使用服务器中转代理（当前文献仅保存在本机浏览器）。请先在「设置 → 云同步」登录。'
+        : '代理令牌不正确，请在「设置 → 跨域代理」中重新登录或填写。',
+      res.status,
+    );
+  }
   if (/not allowed/i.test(detail))
     return new NetError('代理不允许访问该网址。服务器上的代理需要开启 ALLOW_ANY_GET=1（见 proxy/README.md）。', res.status);
   if (res.status === 404) return new NetError(`找不到资源（404）：${url}`, 404);
@@ -32,6 +46,9 @@ export async function proxyGet(url: string, signal?: AbortSignal): Promise<Respo
   const s = getSettings();
   const proxy = effectiveProxy(s);
   if (!proxy.url) throw new NetError('需要先在「设置 → 跨域代理」中配置代理地址。');
+  if (!proxy.builtIn && isUnauthSameOriginProxy(proxy.url, proxy.token)) {
+    throw new NetError('未登录账号，无法使用服务器中转代理（当前仅本地模式，文献与笔记仅保存在本机浏览器）。请先在「设置 → 云同步」登录。', 401);
+  }
   const headers = new Headers();
   if (proxy.token) headers.set('x-proxy-token', proxy.token);
   let res: Response;

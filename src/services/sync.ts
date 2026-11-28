@@ -233,6 +233,7 @@ export async function clearLocalWorkspace(): Promise<void> {
       translateProviderId: null,
       chatProviderId: null,
       tagColors: {},
+      ...(!desktop() ? { proxyToken: '' } : {}),
     });
   } finally {
     suppressHooks = false;
@@ -737,6 +738,20 @@ function scheduleAutoSync(delayMs = 2000) {
 export function initAutoSync() {
   if (autoInit) return;
   autoInit = true;
+
+  // Revoke any stale server-issued proxy token left in localStorage from a pre-v0.10.11 logout
+  if (!desktop() && typeof location !== 'undefined' && !useSync.getState().token) {
+    const cur = useSettings.getState();
+    const sameOrigin = cur.proxyUrl && cur.proxyUrl.replace(/\/+$/, '') === location.origin.replace(/\/+$/, '');
+    if (sameOrigin && cur.proxyToken) {
+      suppressHooks = true;
+      try {
+        cur.set({ proxyToken: '' });
+      } finally {
+        suppressHooks = false;
+      }
+    }
+  }
 
   const tables: TombstoneTable[] = ['docs', 'collections', 'notes', 'inks', 'glossary', 'chats'];
   for (const name of tables) {

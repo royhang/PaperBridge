@@ -63,6 +63,7 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     useSettings.getState().set({
       providers: [{ id: 'p-alice', name: 'Alice Key', kind: 'openai', apiKey: 'sk-alice', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' }],
       translateProviderId: 'p-alice',
+      proxyToken: 'server-secret-proxy-token',
     });
     useSync.getState().set({
       serverUrl: 'https://sync.example.com',
@@ -133,11 +134,12 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
       return new Response('{}', { status: 200 });
     });
 
-    // 1. Logout wipes Alice's local data, tombstones, and API keys
+    // 1. Logout wipes Alice's local data, tombstones, API keys, and server proxy token
     await logoutAccount();
     expect(await db.docs.count()).toBe(0);
     expect(await db.collections.count()).toBe(0);
     expect(useSettings.getState().providers).toEqual([]);
+    expect(useSettings.getState().proxyToken).toBe('');
     expect(useSync.getState().tombstones.docs).toEqual({});
 
     // 2. Even if leftover local data existed before logging into Bob, default login isolates Bob cleanly
