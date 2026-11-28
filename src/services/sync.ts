@@ -1,8 +1,11 @@
 import { db, type ChatRecord, type Collection, type DocRecord, type GlossaryEntry, type InkStroke, type NoteRecord, type TranslationRecord } from '../db/db';
 import { desktop } from '../lib/desktop';
 import { hasWebCryptoSubtle } from '../lib/sha256';
+import { useLibrary } from '../store/library';
+import { useReader } from '../store/reader';
 import { useSettings, type Settings } from '../store/settings';
 import { emptyDirty, emptyTombstones, useSync, type DirtyMap, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
+import { useTabs } from '../store/tabs';
 
 const SYNCED_SETTING_KEYS = [
   'providers',
@@ -175,37 +178,174 @@ function applyProxyHint(serverBase: string, proxy?: { token?: string }) {
   }
 }
 
-export async function registerAccount(serverUrl: string, username: string, password: string, inviteCode?: string) {
+export function accountKey(serverUrl: string, username: string): string {
+  const base = normalizeServerUrl(serverUrl);
+  const user = username.trim().toLowerCase();
+  return base && user ? `${base}|${user}` : '';
+}
+
+/**
+ * Wipe all account-scoped local IndexedDB tables, open tabs, reader state, library filters,
+ * and synced credentials/tags without firing Dexie deletion hooks (so zero tombstones leak
+ * to the previous or next account).
+ */
+export async function clearLocalWorkspace(): Promise<void> {
+  syncSessionEpoch++;
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+  rerunQueued = false;
+  pendingMissingUploads.clear();
+  inflightDownloads.clear();
+
+  useTabs.getState().closeAll();
+  useReader.getState().close();
+  const lib = useLibrary.getState();
+  lib.select(null);
+  lib.setChecked([]);
+  lib.setView({ kind: 'all' });
+  lib.clearFilters();
+  lib.setQuery('');
+
+  suppressHooks = true;
+  try {
+    await db.transaction(
+      'rw',
+      [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations, db.paragraphs, db.doctext],
+      async () => {
+        await Promise.all([
+          db.docs.clear(),
+          db.blobs.clear(),
+          db.collections.clear(),
+          db.notes.clear(),
+          db.inks.clear(),
+          db.glossary.clear(),
+          db.chats.clear(),
+          db.translations.clear(),
+          db.paragraphs.clear(),
+          db.doctext.clear(),
+        ]);
+      },
+    );
+    useSettings.getState().set({
+      providers: [],
+      translateProviderId: null,
+      chatProviderId: null,
+      tagColors: {},
+    });
+  } finally {
+    suppressHooks = false;
+  }
+}
+
+function hasPendingLocalChanges(): boolean {
+  const s = useSync.getState();
+  if (s.dirtySettings) return true;
+  for (const list of Object.values(s.dirty ?? {})) {
+    if (list?.length) return true;
+  }
+  for (const map of Object.values(s.dirtyTombstones ?? {})) {
+    if (map && Object.keys(map).length > 0) return true;
+  }
+  return false;
+}
+
+export async function registerAccount(
+  serverUrl: string,
+  username: string,
+  password: string,
+  inviteCode?: string,
+  opts?: { mergeLocal?: boolean },
+) {
   const base = normalizeServerUrl(serverUrl);
   const res = await apiJson<{ username: string; token: string; proxy?: { token?: string } }>(base, '/api/auth/register', {
     method: 'POST',
     body: JSON.stringify({ username: username.trim().toLowerCase(), password, inviteCode: inviteCode?.trim() || undefined, device: deviceLabel() }),
   });
+  const nextKey = accountKey(base, res.username);
+  const prev = useSync.getState();
+  const prevKey = prev.lastAccountKey || accountKey(prev.serverUrl, prev.username);
+  const switchingAccount = !!prevKey && prevKey !== nextKey;
+  if (switchingAccount || opts?.mergeLocal === false) {
+    await clearLocalWorkspace();
+  } else {
+    syncSessionEpoch++;
+  }
   applyProxyHint(base, res.proxy);
   const encKeyB64 = await deriveKeyB64(res.username, password);
-  useSync.getState().set({ serverUrl: base, username: res.username, token: res.token, encKeyB64, lastError: '' });
-  await syncNow();
+  useSync.getState().set({
+    serverUrl: base,
+    username: res.username,
+    lastAccountKey: nextKey,
+    token: res.token,
+    encKeyB64,
+    lastRevision: 0,
+    lastSyncAt: 0,
+    ...(switchingAccount || opts?.mergeLocal === false
+      ? { settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false }
+      : {}),
+    lastError: '',
+  });
+  await syncNow({ full: true });
   return res;
 }
 
-export async function loginAccount(serverUrl: string, username: string, password: string) {
+export async function loginAccount(
+  serverUrl: string,
+  username: string,
+  password: string,
+  opts?: { mergeLocal?: boolean },
+) {
   const base = normalizeServerUrl(serverUrl);
   const res = await apiJson<{ username: string; token: string; proxy?: { token?: string } }>(base, '/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ username: username.trim().toLowerCase(), password, device: deviceLabel() }),
   });
+  const nextKey = accountKey(base, res.username);
+  const prev = useSync.getState();
+  const prevKey = prev.lastAccountKey || accountKey(prev.serverUrl, prev.username);
+  const sameAccount = !!prevKey && prevKey === nextKey;
+  // Isolate accounts strictly: always clear local workspace when switching accounts,
+  // or when logging into an existing account unless the user explicitly opted to merge offline local files.
+  const shouldClear = !sameAccount && !opts?.mergeLocal;
+  if (shouldClear) {
+    await clearLocalWorkspace();
+  } else {
+    syncSessionEpoch++;
+  }
   applyProxyHint(base, res.proxy);
   const encKeyB64 = await deriveKeyB64(res.username, password);
-  useSync.getState().set({ serverUrl: base, username: res.username, token: res.token, encKeyB64, lastError: '' });
-  await syncNow();
+  useSync.getState().set({
+    serverUrl: base,
+    username: res.username,
+    lastAccountKey: nextKey,
+    token: res.token,
+    encKeyB64,
+    lastRevision: sameAccount ? prev.lastRevision : 0,
+    ...(shouldClear
+      ? { lastSyncAt: 0, settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false }
+      : {}),
+    lastError: '',
+  });
+  await syncNow({ full: !sameAccount });
   return res;
 }
 
 export async function logoutAccount() {
   const { serverUrl, token } = useSync.getState();
+  // Best-effort flush of unsaved local edits to the current account before wiping local cache
+  if (serverUrl && token && hasPendingLocalChanges()) {
+    try {
+      await Promise.race([syncNow(), new Promise((r) => setTimeout(r, 4000))]);
+    } catch {
+      /* best-effort flush */
+    }
+  }
   if (serverUrl && token) {
     void apiJson(serverUrl, '/api/auth/logout', { method: 'POST' }, token).catch(() => {});
   }
+  await clearLocalWorkspace();
   useSync.getState().clearAuth();
 }
 
@@ -289,6 +429,7 @@ function pickSyncedSettings(s: Settings): SyncedSettings {
 let inFlight: Promise<boolean> | null = null;
 let rerunQueued = false;
 let suppressHooks = false;
+let syncSessionEpoch = 0;
 let blobInFlight: Promise<void> | null = null;
 const pendingMissingUploads = new Set<string>();
 const inflightDownloads = new Map<string, Promise<boolean>>();
@@ -303,6 +444,7 @@ export async function ensurePdfBlobDownloaded(docId: string): Promise<boolean> {
   const inflight = inflightDownloads.get(docId);
   if (inflight) return inflight;
 
+  const epoch = syncSessionEpoch;
   const task = (async () => {
     try {
       const dlRes = await fetchWithTimeout(
@@ -310,8 +452,9 @@ export async function ensurePdfBlobDownloaded(docId: string): Promise<boolean> {
         { headers: { Authorization: `Bearer ${st.token}` } },
         120_000,
       );
-      if (!dlRes.ok) return false;
+      if (!dlRes.ok || epoch !== syncSessionEpoch) return false;
       const buf = await dlRes.arrayBuffer();
+      if (epoch !== syncSessionEpoch) return false;
       suppressHooks = true;
       try {
         await db.blobs.put({ id: doc.id, blob: new Blob([buf], { type: 'application/pdf' }) });
@@ -336,14 +479,16 @@ function syncBlobsInBackground(missingUploads: string[]) {
   if (blobInFlight) return;
   const st0 = useSync.getState();
   if (!st0.serverUrl || !st0.token) return;
+  const epoch = syncSessionEpoch;
 
   blobInFlight = (async () => {
     try {
       const serverBase = normalizeServerUrl(useSync.getState().serverUrl);
       const token = useSync.getState().token;
-      if (!serverBase || !token) return;
+      if (!serverBase || !token || epoch !== syncSessionEpoch) return;
 
       const localDocs = await db.docs.toArray();
+      if (epoch !== syncSessionEpoch) return;
       const docByHash = new Map<string, DocRecord>();
       for (const d of localDocs) if (d.hasPdf && d.hash) docByHash.set(d.hash, d);
 
@@ -351,12 +496,12 @@ function syncBlobsInBackground(missingUploads: string[]) {
       const uploads = [...pendingMissingUploads];
       pendingMissingUploads.clear();
       for (let i = 0; i < uploads.length; i++) {
-        if (!useSync.getState().token) return;
+        if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
         const h = uploads[i];
         const d = docByHash.get(h);
         if (!d) continue;
         const b = await db.blobs.get(d.id);
-        if (!b) continue;
+        if (!b || epoch !== syncSessionEpoch) continue;
         useSync.getState().set({ blobProgress: `后台上传 PDF (${i + 1}/${uploads.length})…` });
         try {
           const upRes = await fetchWithTimeout(
@@ -373,20 +518,21 @@ function syncBlobsInBackground(missingUploads: string[]) {
       // 2. Download missing local PDFs
       const missingLocal: DocRecord[] = [];
       for (const d of localDocs) {
+        if (epoch !== syncSessionEpoch) return;
         if (!d.hasPdf || !d.hash || d.deletedAt) continue;
         const exists = await db.blobs.get(d.id);
         if (!exists) missingLocal.push(d);
       }
       for (let i = 0; i < missingLocal.length; i++) {
-        if (!useSync.getState().token) return;
+        if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
         const d = missingLocal[i];
         useSync.getState().set({ blobProgress: `后台下载 PDF (${i + 1}/${missingLocal.length})…` });
         await ensurePdfBlobDownloaded(d.id);
       }
     } finally {
-      useSync.getState().set({ blobProgress: '' });
+      if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
       blobInFlight = null;
-      if (pendingMissingUploads.size > 0 && useSync.getState().token) {
+      if (pendingMissingUploads.size > 0 && useSync.getState().token && epoch === syncSessionEpoch) {
         syncBlobsInBackground([]);
       }
     }
@@ -401,6 +547,7 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
     return inFlight;
   }
 
+  const epoch = syncSessionEpoch;
   inFlight = (async () => {
     const sync = useSync.getState();
     const useDelta = !opts?.full && sync.lastRevision > 0;
@@ -463,6 +610,9 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
         sync.token,
         useDelta ? 20_000 : 45_000,
       );
+
+      // Discard response if the user logged out or switched accounts while this request was in flight
+      if (epoch !== syncSessionEpoch) return false;
 
       // Clear only the dirty keys we actually sent (preserving edits made while in-flight)
       useSync.getState().clearDirty(dirtySnap, delSnap, !!settingsPayload);
@@ -548,6 +698,7 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       syncBlobsInBackground(res.missingBlobs ?? []);
       return true;
     } catch (e) {
+      if (epoch !== syncSessionEpoch) return false;
       const err = e as Error & { status?: number };
       if (err.status === 401) {
         useSync.getState().set({ status: 'error', progress: '', lastError: '登录已失效，请重新登录' });
@@ -557,9 +708,11 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       return false;
     } finally {
       inFlight = null;
-      if (rerunQueued) {
+      if (rerunQueued && epoch === syncSessionEpoch) {
         rerunQueued = false;
         setTimeout(() => void syncNow(), 350);
+      } else {
+        rerunQueued = false;
       }
     }
   })();

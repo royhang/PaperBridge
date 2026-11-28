@@ -32,6 +32,8 @@ export function defaultSyncServerUrl(): string {
 export interface SyncStore {
   serverUrl: string;
   username: string;
+  /** Last synced account identity (`serverUrl|username`) used to detect account switches and prevent cross-account bleed. */
+  lastAccountKey: string;
   token: string;
   /** Locally cached PBKDF2-derived AES-256 key (base64) for E2E settings sync; cleared on logout. */
   encKeyB64: string;
@@ -65,6 +67,7 @@ export const useSync = create<SyncStore>()(
     (set) => ({
       serverUrl: defaultSyncServerUrl(),
       username: '',
+      lastAccountKey: '',
       token: '',
       encKeyB64: '',
       syncSettings: true,
@@ -126,10 +129,13 @@ export const useSync = create<SyncStore>()(
       clearAuth: () =>
         set({
           username: '',
+          lastAccountKey: '',
           token: '',
           encKeyB64: '',
+          settingsUpdatedAt: 0,
           lastSyncAt: 0,
           lastRevision: 0,
+          tombstones: emptyTombstones(),
           dirty: emptyDirty(),
           dirtyTombstones: emptyTombstones(),
           dirtySettings: false,
@@ -144,6 +150,7 @@ export const useSync = create<SyncStore>()(
       partialize: (s) => ({
         serverUrl: s.serverUrl.includes('appassets.androidplatform.net') ? '' : s.serverUrl,
         username: s.username,
+        lastAccountKey: s.lastAccountKey,
         token: s.token,
         encKeyB64: s.encKeyB64,
         syncSettings: s.syncSettings,
@@ -157,9 +164,15 @@ export const useSync = create<SyncStore>()(
         dirtySettings: s.dirtySettings,
       }),
       onRehydrateStorage: () => (state) => {
-        if (state?.serverUrl?.includes('appassets.androidplatform.net')) {
-          state.set({ serverUrl: '' });
+        if (!state) return;
+        const patch: Partial<SyncStore> = {};
+        if (state.serverUrl?.includes('appassets.androidplatform.net')) {
+          patch.serverUrl = '';
         }
+        if (!state.lastAccountKey && state.username && state.serverUrl) {
+          patch.lastAccountKey = `${state.serverUrl.trim().replace(/\/+$/, '')}|${state.username.trim().toLowerCase()}`;
+        }
+        if (Object.keys(patch).length) state.set(patch);
       },
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<SyncStore>;

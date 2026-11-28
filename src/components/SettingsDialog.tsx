@@ -1256,6 +1256,14 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
   const [serverInfo, setServerInfo] = useState<{ ok: boolean; allowRegister: boolean; inviteRequired: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [localDocCount, setLocalDocCount] = useState(0);
+  const [mergeLocalOnLogin, setMergeLocalOnLogin] = useState(false);
+  const [mergeLocalOnRegister, setMergeLocalOnRegister] = useState(true);
+
+  useEffect(() => {
+    if (sync.token && sync.username) return;
+    void db.docs.count().then(setLocalDocCount).catch(() => {});
+  }, [sync.token, sync.username]);
 
   const testServer = async (targetUrl?: string) => {
     const raw = (targetUrl ?? serverInput).trim();
@@ -1285,11 +1293,11 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
     setMsg('');
     try {
       if (mode === 'register') {
-        await registerAccount(serverInput, username, password, inviteCode);
+        await registerAccount(serverInput, username, password, inviteCode, { mergeLocal: mergeLocalOnRegister });
         setMsg('✓ 注册成功，已完成首次云同步');
       } else {
-        await loginAccount(serverInput, username, password);
-        setMsg('✓ 登录成功，已完成数据合并');
+        await loginAccount(serverInput, username, password, { mergeLocal: mergeLocalOnLogin });
+        setMsg('✓ 登录成功，已同步该账号云端数据');
       }
       clearDraft();
     } catch (e) {
@@ -1377,11 +1385,18 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
           )}
           <button
             className="btn danger"
-            onClick={() => {
-              if (confirm('退出当前同步账号？本地已保存的文献和笔记不会被删除。')) void logoutAccount();
+            disabled={busy}
+            onClick={async () => {
+              if (!confirm(`退出当前账号「@${sync.username}」？\n\n将先同步未保存改动，再清空本机缓存的文献、笔记与 API 配置，确保切换其他账号时不串文件（云端数据完整保留，重新登录即可恢复）。`)) return;
+              setBusy(true);
+              try {
+                await logoutAccount();
+              } finally {
+                setBusy(false);
+              }
             }}
           >
-            退出登录
+            {busy ? '正在退出…' : '退出登录'}
           </button>
         </div>
       </>
@@ -1448,6 +1463,26 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
         </div>
       )}
 
+      {localDocCount > 0 && (
+        <label className="check" style={{ marginBottom: 12 }}>
+          <input
+            type="checkbox"
+            checked={mode === 'register' ? mergeLocalOnRegister : mergeLocalOnLogin}
+            onChange={(e) =>
+              mode === 'register' ? setMergeLocalOnRegister(e.target.checked) : setMergeLocalOnLogin(e.target.checked)
+            }
+          />
+          {mode === 'register'
+            ? `将本机现有的 ${localDocCount} 篇离线文献上传到新账号`
+            : `将本机现有的 ${localDocCount} 篇本地文献合并到此账号`}
+          <span className="hint">
+            {mode === 'register'
+              ? '取消勾选将从空白文库开始，避免混入其他账号残留文件。'
+              : '默认不勾选：登录时清空本机残留缓存并仅拉取该账号的云端文库，防止不同账号串文件。'}
+          </span>
+        </label>
+      )}
+
       {msg && (
         <div className={msg.startsWith('✓') ? 'hint' : 'error-box'} style={{ marginBottom: 10, color: msg.startsWith('✓') ? 'var(--success)' : undefined }}>
           {msg}
@@ -1511,9 +1546,10 @@ function TranslateSection() {
           <label>PDF 纸张护眼模式</label>
           <select className="select" value={s.pdfTheme ?? 'auto'} onChange={(e) => s.set({ pdfTheme: e.target.value as typeof s.pdfTheme })}>
             <option value="auto">跟随深浅主题（黑夜自动暗夜护眼）</option>
-            <option value="dim">柔光暖纸（保留原图色彩不刺眼）</option>
-            <option value="dark">始终暗夜护眼（柔和深底浅字）</option>
             <option value="original">始终原始纯白</option>
+            <option value="parchment">羊皮纸（复古护眼纸感）</option>
+            <option value="dim">柔光护眼（保留原图色彩不刺眼）</option>
+            <option value="dark">始终暗夜护眼（柔和深底浅字）</option>
           </select>
         </div>
       </div>
