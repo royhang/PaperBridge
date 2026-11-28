@@ -5,7 +5,7 @@ import { nextPdfTheme, resolvePdfTheme, useResolvedDark } from '../lib/theme';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
 import { invalidateTranslations, runFullText, stopFullText } from '../services/fulltext';
 import { ensurePdfBlobDownloaded } from '../services/sync';
-import { useReader } from '../store/reader';
+import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { getReaderSnapshot, getWarmPdf, saveReaderSnapshot, setWarmPdf, useTabs } from '../store/tabs';
 import { Icon } from './Icon';
@@ -62,7 +62,15 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       const jump = useTabs.getState().consumePendingPage(docId);
       const start = jump ? jump - 1 : (snap?.currentPage ?? doc.lastPage);
       const clamped = Math.max(0, Math.min(start, loaded.numPages - 1));
-      useReader.getState().open(docId, doc.title, loaded, clamped, snap);
+      const cachedCount = !snap?.viewMode && !doc.lastViewMode ? await db.translations.where('docId').equals(docId).count() : 0;
+      if (cancelled) return;
+      const initialViewMode = resolveInitialViewMode({
+        snapshotViewMode: snap?.viewMode,
+        savedViewMode: doc.lastViewMode,
+        cachedTranslationsCount: cachedCount,
+        isNarrowScreen: window.innerWidth < 760,
+      });
+      useReader.getState().open(docId, doc.title, loaded, clamped, snap, initialViewMode);
       useTabs.getState().updateTab(docId, { title: doc.title, page: clamped });
       if (useTabs.getState().active.kind === 'doc') document.title = `${doc.title} · PaperBridge`;
       await db.docs.update(docId, { lastOpenedAt: Date.now(), ...(doc.status === 'unread' ? { status: 'reading' as const } : {}) });

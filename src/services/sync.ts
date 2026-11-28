@@ -663,6 +663,11 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
               if (rChats.length) await db.chats.bulkPut(rChats);
               if (rTrans.length) await db.translations.bulkPut(rTrans);
             });
+            // If new translations arrived for the currently open paper, re-hydrate visible translated pages automatically
+            const curDocId = useReader.getState().docId;
+            if (curDocId && rTrans.some((t) => t.docId === curDocId)) {
+              useReader.getState().bumpTransVersion();
+            }
           }
 
           // Apply E2E-decrypted remote settings if newer

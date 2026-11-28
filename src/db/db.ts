@@ -15,6 +15,8 @@ export interface DocRecord {
   addedAt: number;
   lastOpenedAt: number;
   lastPage: number;
+  /** Last remembered reader view mode ('original' | 'dual' | 'translated'), synced across devices. */
+  lastViewMode?: 'original' | 'dual' | 'translated';
   /** sha-256 of file bytes — used to dedupe imports ('' when there is no PDF yet) */
   hash: string;
   /** Bibliographic metadata. `title` above is kept in sync with meta.title for display. */

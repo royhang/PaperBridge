@@ -436,11 +436,38 @@ export function describeError(e: unknown): string {
 }
 
 /** Cache-only lookup (no network). Returns '' for misses. Safe to call without a configured provider. */
-export async function getCachedTranslations(texts: string[], opts: Pick<TranslateOpts, 'docId' | 'docTitle'>): Promise<string[]> {
+export async function getCachedTranslations(texts: string[], opts: Pick<TranslateOpts, 'docId' | 'docTitle' | 'extraRule'>): Promise<string[]> {
+  if (!texts.length) return [];
+  const results = texts.map(() => '');
   const cfg = getProviderConfig(getSettings().translateProviderId);
-  if (!cfg || !texts.length) return texts.map(() => '');
-  const snap = await snapshot(opts, cfg);
-  const keys = await Promise.all(texts.map((t) => cacheKey(snap, t)));
-  const rows = await db.translations.bulkGet(keys);
-  return rows.map((r) => r?.result ?? '');
+  if (cfg) {
+    const snap = await snapshot(opts, cfg);
+    const keys = await Promise.all(texts.map((t) => cacheKey(snap, t)));
+    const rows = await db.translations.bulkGet(keys);
+    rows.forEach((r, i) => {
+      if (r?.result) results[i] = r.result;
+    });
+  }
+  // Fallback by (docId, source): ensures already-translated papers display their cached translation immediately
+  // even after switching models/devices, updating glossary, or before configuring an API key on a new device.
+  if (opts.docId && results.some((r) => !r)) {
+    const docRows = await db.translations.where('docId').equals(opts.docId).toArray();
+    if (docRows.length) {
+      const bySource = new Map<string, { result: string; createdAt: number }>();
+      for (const row of docRows) {
+        if (!row.source || !row.result) continue;
+        const prev = bySource.get(row.source);
+        if (!prev || row.createdAt > prev.createdAt) {
+          bySource.set(row.source, { result: row.result, createdAt: row.createdAt });
+        }
+      }
+      texts.forEach((t, i) => {
+        if (!results[i]) {
+          const hit = bySource.get(t);
+          if (hit) results[i] = hit.result;
+        }
+      });
+    }
+  }
+  return results;
 }

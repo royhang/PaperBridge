@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { PDFDocumentProxy } from '../pdf/loader';
-import type { InkTarget, NRect } from '../db/db';
+import { db, type InkTarget, type NRect } from '../db/db';
 import type { ReaderSnapshot } from './tabs';
 
 export type SideTab = 'translate' | 'parallel' | 'chat' | 'notes' | 'glossary';
@@ -77,6 +77,8 @@ interface ReaderStore {
   /** Bumped whenever translation settings change, so views re-read the cache. */
   transVersion: number;
   resetTranslations: () => void;
+  /** Bump transVersion without clearing already-rendered pages (e.g. after cloud sync delivers new translations). */
+  bumpTransVersion: () => void;
   /** Per page translated PDF (rendered in the 双栏 / 译文 views). */
   pageStates: Record<number, PageState>;
   viewMode: ViewMode;
@@ -101,7 +103,7 @@ interface ReaderStore {
   toggleFocusMode: () => void;
   handoffTo: (target: 'glossary' | 'chat', text: string, pin?: PinnedSelection) => void;
   consumeHandoff: () => void;
-  open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot) => void;
+  open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode) => void;
   close: () => void;
   setScale: (s: number) => void;
   setCurrentPage: (p: number) => void;
@@ -139,6 +141,7 @@ export const useReader = create<ReaderStore>()((set) => ({
   fullTextRunning: false,
   transVersion: 0,
   resetTranslations: () => set((s) => ({ paraStates: {}, pageStates: {}, transVersion: s.transVersion + 1 })),
+  bumpTransVersion: () => set((s) => ({ transVersion: s.transVersion + 1 })),
   pageStates: {},
   viewMode: 'original',
   handoff: null,
@@ -170,7 +173,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       pinnedSelection: pin ?? s.pinnedSelection,
     })),
   consumeHandoff: () => set({ handoff: null }),
-  open: (docId, title, pdf, page, snapshot) =>
+  open: (docId, title, pdf, page, snapshot, initialViewMode) =>
     set((s) => {
       const keepTrans = snapshot && snapshot.transVersion === s.transVersion;
       return {
@@ -179,7 +182,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         pdf,
         currentPage: page,
         scale: snapshot?.scale ?? s.scale,
-        viewMode: snapshot?.viewMode ?? 'original',
+        viewMode: snapshot?.viewMode ?? initialViewMode ?? 'original',
         sideTab: snapshot?.sideTab ?? s.sideTab,
         sideOpen: snapshot?.sideOpen ?? s.sideOpen,
         selection: null,
@@ -223,5 +226,26 @@ export const useReader = create<ReaderStore>()((set) => ({
   setParaStates: (m) => set((s) => ({ paraStates: { ...s.paraStates, ...m } })),
   setFullTextRunning: (fullTextRunning) => set({ fullTextRunning }),
   setPageState: (page, st) => set((s) => ({ pageStates: { ...s.pageStates, [page]: st } })),
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode: (viewMode) =>
+    set((s) => {
+      if (s.docId && s.viewMode !== viewMode) {
+        void db.docs.update(s.docId, { lastViewMode: viewMode, updatedAt: Date.now() }).catch(() => {});
+      }
+      return { viewMode };
+    }),
 }));
+
+/** Decide which view mode a paper should open in: honor snapshot / explicit lastViewMode (including 'original'), otherwise auto-show translation if cached. */
+export function resolveInitialViewMode(opts: {
+  snapshotViewMode?: ViewMode;
+  savedViewMode?: ViewMode;
+  cachedTranslationsCount: number;
+  isNarrowScreen: boolean;
+}): ViewMode {
+  if (opts.snapshotViewMode) return opts.snapshotViewMode;
+  if (opts.savedViewMode) return opts.savedViewMode;
+  if (opts.cachedTranslationsCount >= 3) {
+    return opts.isNarrowScreen ? 'translated' : 'dual';
+  }
+  return 'original';
+}
