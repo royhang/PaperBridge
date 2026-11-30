@@ -218,3 +218,113 @@ describe('IEEE 2-column first page layout', () => {
     expect(findGutters(ops)).toEqual([]);
   });
 });
+
+describe('Nomenclature / borderless key-value tables', () => {
+  it('keeps keys untranslated, splits every definition row into its own left-aligned cell with full column width, preserves subheadings and oblique variables', () => {
+    const ops: ShowOp[] = [];
+    const oblique = { size: 8.5, trm: [8.5, 0, 1.8, 8.5, 0, 0] as [number, number, number, number, number, number] };
+
+    // Left page column [42..294]: key x=42, definition value x=104..294
+    ops.push(makeOp('Parameters', 42, 720, { size: 8.5, width: 44, trm: [8.5, 0, 1.8, 8.5, 42, 720] }));
+    ops.push(makeOp('CPt', 42, 706, { size: 8.5, baseFont: 'CMMI8', width: 16 }));
+    ops.push(makeOp('total operation cost of crude oil process in', 104, 706, { size: 8.5, width: 185 }));
+    ops.push(makeOp('time period', 104, 696, { size: 8.5, width: 44 }));
+    ops.push(makeOp('t', 151, 696, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 151, 696] }));
+
+    ops.push(makeOp('ECj,t', 42, 684, { size: 8.5, baseFont: 'CMMI8', width: 22 }));
+    ops.push(makeOp('unit comprehensive energy consumption', 104, 684, { size: 8.5, width: 175 }));
+    ops.push(makeOp('of unit', 104, 674, { size: 8.5, width: 28 }));
+    ops.push(makeOp('j', 135, 674, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 135, 674] }));
+    ops.push(makeOp('in period', 143, 674, { size: 8.5, width: 34 }));
+    ops.push(makeOp('t', 180, 674, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 180, 674] }));
+
+    ops.push(makeOp('NPV', 42, 662, { size: 8.5, width: 18 }));
+    ops.push(makeOp('net present value of the refinery plan', 104, 662, { size: 8.5, width: 165 }));
+
+    ops.push(makeOp('CA', 42, 650, { size: 8.5, width: 14 }));
+    ops.push(makeOp('cost of changeovers between charging tanks', 104, 650, { size: 8.5, width: 180 }));
+
+    ops.push(makeOp('Igg,n,t', 42, 638, { size: 8.5, baseFont: 'CMMI8', width: 26 }));
+    ops.push(makeOp('inventory amount of charging tank', 104, 638, { size: 8.5, width: 140 }));
+    ops.push(makeOp('g', 247, 638, { ...oblique, width: 5, trm: [8.5, 0, 1.8, 8.5, 247, 638] }));
+    ops.push(makeOp('in', 255, 638, { size: 8.5, width: 8 }));
+    ops.push(makeOp('event', 104, 628, { size: 8.5, width: 24 }));
+    ops.push(makeOp('n', 131, 628, { ...oblique, width: 5, trm: [8.5, 0, 1.8, 8.5, 131, 628] }));
+
+    ops.push(makeOp('H', 42, 616, { size: 8.5, width: 8 }));
+    ops.push(makeOp('total production horizon', 104, 616, { size: 8.5, width: 105 }));
+
+    // Right page column [312..564]: key x=312, value x=374..564 + Problem statement prose below
+    ops.push(makeOp('TVb', 312, 720, { size: 8.5, baseFont: 'CMMI8', width: 18 }));
+    ops.push(makeOp('beginning time of unloading operation in', 374, 720, { size: 8.5, width: 188 }));
+    ops.push(makeOp('event', 374, 710, { size: 8.5, width: 24 }));
+    ops.push(makeOp('n', 401, 710, { ...oblique, width: 5, trm: [8.5, 0, 1.8, 8.5, 401, 710] }));
+
+    ops.push(makeOp('Vi,j,t', 312, 698, { size: 8.5, baseFont: 'CMMI8', width: 20 }));
+    ops.push(makeOp('consumed amount of material', 374, 698, { size: 8.5, width: 120 }));
+    ops.push(makeOp('i', 497, 698, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 497, 698] }));
+    ops.push(makeOp('in unit', 504, 698, { size: 8.5, width: 28 }));
+    ops.push(makeOp('j', 535, 698, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 535, 698] }));
+    ops.push(makeOp('during period', 374, 688, { size: 8.5, width: 56 }));
+    ops.push(makeOp('t', 433, 688, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 433, 688] }));
+
+    ops.push(makeOp('VOi,j,t', 312, 676, { size: 8.5, baseFont: 'CMMI8', width: 24 }));
+    ops.push(makeOp('produced amount of material', 374, 676, { size: 8.5, width: 120 }));
+    ops.push(makeOp('i', 497, 676, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 497, 676] }));
+    ops.push(makeOp('in unit', 504, 676, { size: 8.5, width: 28 }));
+    ops.push(makeOp('j', 535, 676, { ...oblique, width: 4, trm: [8.5, 0, 1.8, 8.5, 535, 676] }));
+
+    ops.push(makeOp('VPi,j,p,t', 312, 664, { size: 8.5, baseFont: 'CMMI8', width: 28 }));
+    ops.push(makeOp('material property', 374, 664, { size: 8.5, width: 72 }));
+    ops.push(makeOp('p', 449, 664, { ...oblique, width: 5, trm: [8.5, 0, 1.8, 8.5, 449, 664] }));
+    ops.push(makeOp('in period', 374, 654, { size: 8.5, width: 38 }));
+    ops.push(makeOp('s', 415, 654, { ...oblique, width: 5, trm: [8.5, 0, 1.8, 8.5, 415, 654] }));
+
+    // Regular prose section below the right nomenclature column
+    ops.push(makeOp('2. Problem statement', 312, 620, { size: 10, baseFont: 'Times-Bold', width: 110 }));
+    ops.push(makeOp('We define the integrated multi-period optimization model for refinery planning.', 312, 602, { size: 9.5, width: 252 }));
+    ops.push(makeOp('The network topology of the integrated refinery processes is shown below.', 312, 590, { size: 9.5, width: 252 }));
+
+    const layout = analyzePage(makeModel(ops), { pageIndex: 2 });
+
+    // Every symbol key (both math-font and plain-text like NPV/CA/H) is kept untranslated
+    for (const sym of ['CPt', 'ECj,t', 'NPV', 'CA', 'Igg,n,t', 'H', 'TVb', 'Vi,j,t', 'VOi,j,t', 'VPi,j,p,t']) {
+      const b = layout.blocks.find((x) => x.lines.some((l) => l.text.includes(sym)));
+      expect(b, sym).toBeDefined();
+      expect(b!.translate, sym).toBe(false);
+    }
+
+    // Section subheading "Parameters" still translates
+    const paramsHeading = layout.blocks.find((x) => x.lines.some((l) => l.text === 'Parameters'));
+    expect(paramsHeading).toBeDefined();
+    expect(paramsHeading!.translate).toBe(true);
+
+    // Every definition is its own separate left-aligned cell block with full value column width
+    const cells = layout.blocks.filter((x) => x.kind === 'cell');
+    expect(cells.length).toBe(10);
+    for (const c of cells) {
+      expect(c.translate).toBe(true);
+      expect(c.align).toBe('left');
+      expect(c.limit.x1).toBeGreaterThan(c.box.x0 + 140);
+    }
+
+    // Wrapped continuation lines stay inside their own row and keep inline oblique variables as {vN} formulas
+    const ecCell = cells.find((c) => c.lines[0].text.startsWith('unit comprehensive energy consumption'));
+    expect(ecCell).toBeDefined();
+    expect(ecCell!.lines).toHaveLength(2);
+    const ecJob = buildJob(ecCell!) as Job;
+    expect(typeof ecJob).toBe('object');
+    expect(ecJob.formulas.length).toBe(2);
+    expect(ecJob.source).toContain('{v0}');
+    expect(ecJob.source).toContain('{v1}');
+
+    const hCell = cells.find((c) => c.lines[0].text === 'total production horizon');
+    expect(hCell).toBeDefined();
+    expect(hCell!.limit.x1).toBeGreaterThan(280);
+
+    // Problem statement prose stays a regular body block
+    const prose = layout.blocks.find((x) => x.kind === 'body' && x.lines[0].text.startsWith('We define'));
+    expect(prose).toBeDefined();
+    expect(prose!.translate).toBe(true);
+  });
+});

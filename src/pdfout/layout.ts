@@ -515,6 +515,127 @@ function dominantColor(ops: ShowOp[]): Rgb {
   return best.split(',').map(Number) as Rgb;
 }
 
+const KV_SKIP_KEY = /^(?:\[\d{1,4}\]|[•◦▪▫■●○‣⁃∙➢►▶◆◇])/u;
+
+/**
+ * Detect borderless key-value / nomenclature lists: aligned columns where a narrow symbol key
+ * sits left of a wrapped definition on the same baseline (ignoring gutters, since the right
+ * half of a 2-column nomenclature page can create its own vertical gutter).
+ */
+function detectNomenclature(
+  lines: Line[],
+  pageW: number,
+): {
+  kvKeys: Set<Line>;
+  kvValueStarts: Set<Line>;
+  kvValueLines: Set<Line>;
+  kvValRight: Map<Line, number>;
+} {
+  const kvKeys = new Set<Line>();
+  const kvValueStarts = new Set<Line>();
+  const kvValueLines = new Set<Line>();
+  const kvValRight = new Map<Line, number>();
+
+  const pairs: { k: Line; v: Line }[] = [];
+  for (const v of lines) {
+    const vt = v.text.trim();
+    if (vt.length < 3 || !LETTERS.test(vt)) continue;
+    let bestKey: Line | undefined;
+    for (const k of lines) {
+      if (k === v) continue;
+      if (k.size < v.size * 0.72) continue;
+      const maxS = Math.max(k.size, v.size);
+      const minS = Math.min(k.size, v.size);
+      if (Math.abs(k.baseline - v.baseline) >= maxS * 0.45) continue;
+      if (k.x1 >= v.x0 - minS * 0.4) continue;
+      if (k.x1 - k.x0 >= pageW * 0.22 || v.x0 - k.x0 >= pageW * 0.28) continue;
+      const kt = k.text.trim();
+      if (!kt || kt.split(/\s+/).length > 3 || KV_SKIP_KEY.test(kt)) continue;
+      const blocked = lines.some(
+        (o) =>
+          o !== k &&
+          o !== v &&
+          o.size >= v.size * 0.72 &&
+          Math.abs(o.baseline - v.baseline) < Math.max(o.size, v.size) * 0.45 &&
+          o.x0 >= k.x1 - 1 &&
+          o.x1 <= v.x0 + 1,
+      );
+      if (blocked) continue;
+      if (!bestKey || k.x0 > bestKey.x0) bestKey = k;
+    }
+    if (bestKey) pairs.push({ k: bestKey, v });
+  }
+
+  type Band = { keyX: number; valX: number; pairs: { k: Line; v: Line }[] };
+  const bands: Band[] = [];
+  for (const p of pairs) {
+    const b = bands.find((g) => Math.abs(p.k.x0 - g.keyX) <= 4 && Math.abs(p.v.x0 - g.valX) <= 4);
+    if (b) {
+      b.pairs.push(p);
+      const n = b.pairs.length;
+      b.keyX = b.keyX + (p.k.x0 - b.keyX) / n;
+      b.valX = b.valX + (p.v.x0 - b.valX) / n;
+    } else {
+      bands.push({ keyX: p.k.x0, valX: p.v.x0, pairs: [p] });
+    }
+  }
+
+  for (const band of bands) {
+    const rows = new Set(band.pairs.map((p) => Math.round(p.v.baseline)));
+    if (rows.size < 3) continue;
+    const ys = band.pairs.map((p) => p.v.baseline);
+    const yMin = Math.min(...ys);
+    const yMax = Math.max(...ys);
+    const s = median(band.pairs.map((p) => p.v.size)) || 10;
+
+    // Collect aligned value lines within [yMin, yMax], plus any trailing continuation lines right below yMin
+    const inBandX = lines
+      .filter((l) => Math.abs(l.x0 - band.valX) <= 4 && !band.pairs.some((p) => p.k === l))
+      .sort((a, b) => b.baseline - a.baseline);
+    const bandValLines: Line[] = [];
+    for (const l of inBandX) {
+      if (l.baseline <= yMax + 1 && l.baseline >= yMin - 1) {
+        if (!l.bold || band.pairs.some((p) => p.v === l)) bandValLines.push(l);
+      }
+    }
+    let tailY = yMin;
+    for (const l of inBandX) {
+      if (l.baseline >= yMin - 1) continue;
+      if (l.baseline < yMin - s * 4.5) break;
+      const gap = tailY - l.baseline;
+      if (gap <= 0 || gap > s * 1.75 || l.bold) break;
+      const interrupted = lines.some(
+        (o) =>
+          o.x0 < band.valX - s * 0.5 &&
+          o.x1 >= band.keyX - 4 &&
+          o.baseline < tailY - 0.5 &&
+          o.baseline > l.baseline - 0.5,
+      );
+      if (interrupted) break;
+      bandValLines.push(l);
+      tailY = l.baseline;
+    }
+
+    if (!bandValLines.length) continue;
+    const valRight = Math.max(...bandValLines.map((l) => l.x1));
+    for (const p of band.pairs) kvValueStarts.add(p.v);
+    for (const l of bandValLines) {
+      kvValueLines.add(l);
+      kvValRight.set(l, valRight);
+    }
+    for (const l of lines) {
+      if (bandValLines.includes(l)) continue;
+      if (l.x0 >= band.keyX - 4 && l.x1 <= band.valX - 1) {
+        if (band.pairs.some((p) => Math.abs(l.baseline - p.v.baseline) < Math.max(l.size, p.v.size) * 0.65)) {
+          kvKeys.add(l);
+        }
+      }
+    }
+  }
+
+  return { kvKeys, kvValueStarts, kvValueLines, kvValRight };
+}
+
 // ------------------------------------------------------------------ main
 
 export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayout {
@@ -756,11 +877,18 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
     return { x0: median(pool.map((m) => m.x0)), x1: median(pool.map((m) => m.x1)) };
   };
 
+  // borderless key-value / nomenclature bands (symbol key on the left, wrapped definition on the right)
+  const { kvKeys, kvValueStarts, kvValueLines, kvValRight } = detectNomenclature(lines, vx1 - vx0);
+
   // equation lines
   const eqNumberLines = lines.filter((l) => EQ_NUMBER.test(l.text));
   const isEq = new Set<Line>(eqNumberLines);
   for (const l of lines) {
     if (isEq.has(l)) continue;
+    if (kvValueLines.has(l)) {
+      if (l.math >= 0.85) isEq.add(l);
+      continue;
+    }
     const col = column(l);
     const indented = l.x0 > col.x0 + l.size * 1.5 && l.x1 < col.x1 - l.size * 1.5;
     const hasNumber = eqNumberLines.some((n) => Math.abs(n.baseline - l.baseline) < l.size * 0.6 && n.x0 > l.x1 && n.x1 <= col.x1 + l.size * 2);
@@ -771,7 +899,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
   while (grew) {
     grew = false;
     for (const l of lines) {
-      if (isEq.has(l)) continue;
+      if (isEq.has(l) || kvValueLines.has(l)) continue;
       const col = column(l);
       const short = l.x1 - l.x0 < (col.x1 - col.x0) * 0.45 && l.x0 > col.x0 + l.size;
       const near = [...isEq].some((e) => Math.abs(e.baseline - l.baseline) < Math.max(e.size, l.size) * 1.6 && hOverlap({ x0: e.x0 - 20, x1: e.x1 + 20 }, l) > 0);
@@ -788,6 +916,9 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
       (Math.abs(a.baseline - b.baseline) < Math.max(a.size, b.size) * 2.4 && hOverlap({ x0: a.x0 - 60, x1: a.x1 + 60 }, b) > 0),
   );
   for (const g of eqGroups) keep(g, 'equation', 'text', 'display equation');
+  for (const k of kvKeys) {
+    if (!isEq.has(k)) keep([k], 'other', 'text', 'nomenclature key');
+  }
 
   // references. A reference zone starts at a "References" heading (or at the top of a page that continues
   // the list) and runs in reading order (columns left → right, top → bottom) until an appendix heading.
@@ -820,7 +951,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
   const refPage = refZone;
 
   // paragraphs
-  const textLines = lines.filter((l) => !isEq.has(l));
+  const textLines = lines.filter((l) => !isEq.has(l) && !kvKeys.has(l));
   type Open = { lines: Line[]; closed: boolean };
   const paras: Open[] = [];
   for (const l of textLines) {
@@ -831,7 +962,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
       const gap = last.baseline - l.baseline;
       return !p.closed && gap > 0 && gap <= Math.max(last.size, l.size) * 1.75 && Math.abs(last.size - l.size) < l.size * 0.07 && hOverlap(last, l) > 0 && !/[.:!?。]$/.test(last.text.trim());
     };
-    const starts = (CAPTION.test(l.text) && !paras.some(midSentence)) || (refPage && inRefZone(l) && REF_START.test(l.text)) || l === refHeading || l === appendix;
+    const starts = (CAPTION.test(l.text) && !paras.some(midSentence)) || (refPage && inRefZone(l) && REF_START.test(l.text)) || l === refHeading || l === appendix || kvValueStarts.has(l);
     // a bold numbered title wrapped onto a second line: the next line's first word did not fit on the first
     const wrapsTitle = (p: Open, l: Line) => {
       const last = p.lines[0];
@@ -895,6 +1026,20 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
         if (refPage && inRefZone(l) && REF_START.test(l.text)) continue;
         if (BULLET.test(l.text)) continue;
         if (inRefZone(l) !== inRefZone(last)) continue;
+        if (kvValueLines.has(l) !== kvValueLines.has(last)) continue;
+        if (
+          kvValueLines.has(l) &&
+          textLines.some(
+            (o) =>
+              o.x0 < l.x0 - s &&
+              o.x0 >= l.x0 - (vx1 - vx0) * 0.28 &&
+              o.x1 <= l.x1 + 2 &&
+              o.baseline < last.baseline - 0.5 &&
+              o.baseline > l.baseline + 0.5,
+          )
+        ) {
+          continue;
+        }
         target = p;
         break;
       }
@@ -929,6 +1074,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
       translate = false;
       reason = REF_START.test(first.text) ? 'reference entry kept as original' : 'reference continuation kept as original';
     } else if (CAPTION.test(first.text)) kind = 'caption';
+    else if (kvValueLines.has(first)) kind = 'cell';
     else if (p.lines.every((l) => l.bold) && p.lines.length <= 3) kind = 'heading';
     // small-caps / all-caps headings ("1 INTRODUCTION", "ABSTRACT", "3.1 VISION TRANSFORMER (VIT)")
     else if (p.lines.length <= 2 && CAPS_HEADING.test(text) && text.replace(/[^\p{L}]/gu, '').length >= 4 && p.lines.every((l) => l.x1 - l.x0 < (column(l).x1 - column(l).x0) * 0.8)) kind = 'heading';
@@ -965,6 +1111,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
     b.align = centred || selfCentred ? 'center' : b.lines.length > 1 ? 'justify' : 'left';
     if (selfCentred) b.indent = 0;
     if (b.kind === 'heading' || b.kind === 'title') b.align = centred || selfCentred ? 'center' : 'left';
+    if (b.kind === 'cell') b.align = 'left';
     // limit: grow down into free space (never into another block, figure, table or equation)
     const below = obstacles(b).filter((o) => o.y1 <= b.box.y0 + 0.5 && hOverlap(o, b.box) > 0);
     const floor = Math.max(vy0 + 18, ...below.map((o) => o.y1 + 1.5));
@@ -973,7 +1120,7 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
       // a short left-aligned line ("Received: July 5, 2019") may run to the right edge of the text around it,
       // up to the next thing on its right
       const near = blocks.filter((o) => o !== b && o.region === 'text' && Math.abs(o.box.x0 - b.box.x0) < b.size * 2 && Math.min(Math.abs(o.box.y0 - b.box.y1), Math.abs(b.box.y0 - o.box.y1)) < b.size * 6);
-      const edge = Math.max(b.box.x1, col.x1, ...near.map((o) => o.box.x1));
+      const edge = Math.max(b.box.x1, col.x1, kvValRight.get(b.lines[0]) ?? 0, ...near.map((o) => o.box.x1));
       const blockers = obstacles(b).filter((o) => o.x0 >= b.box.x1 - 0.5 && o.y0 < b.box.y1 && o.y1 > b.box.y0);
       right = Math.max(b.box.x1, Math.min(edge, ...blockers.map((o) => o.x0 - 2)));
     }

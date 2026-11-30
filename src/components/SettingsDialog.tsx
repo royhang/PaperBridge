@@ -14,7 +14,7 @@ import { ensureOk } from '../providers/sse';
 import { checkSyncServer, loginAccount, logoutAccount, registerAccount, syncNow } from '../services/sync';
 import { download } from '../services/export';
 import { describeError } from '../services/translate';
-import { checkForUpdates, type UpdateInfo } from '../services/update';
+import { APP_VERSION, checkForUpdates, type UpdateInfo } from '../services/update';
 import { DEFAULT_PROMPTS, defaultProxyUrl, useSettings, type PromptTemplates } from '../store/settings';
 import { useSync } from '../store/sync';
 import { useEscape } from '../lib/useEscape';
@@ -1689,8 +1689,13 @@ function GeneralSection() {
   const fontSize = useSettings((s) => s.readerFontSize);
   const set = useSettings((s) => s.set);
   const d = desktop();
+  const installed = usePwaInstall((s) => s.installed);
+  const webUpdateReady = usePwaInstall((s) => s.webUpdateReady);
+  const checkWebUpdate = usePwaInstall((s) => s.checkWebUpdate);
+  const applyWebUpdate = usePwaInstall((s) => s.applyWebUpdate);
   const [upd, setUpd] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
+  const [webMsg, setWebMsg] = useState('');
   const [updErr, setUpdErr] = useState('');
 
   useEffect(() => {
@@ -1724,18 +1729,33 @@ function GeneralSection() {
       </div>
       <div className="field" style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
         <label>版本与更新</label>
-        <div className="row">
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
           <span className="hint">
-            PaperBridge {d ? `桌面版 v${d.version} (${d.platform})` : '网页版'}
+            PaperBridge {d ? `桌面版 v${d.version} (${d.platform})` : `网页版 v${APP_VERSION}${installed ? '（主屏幕模式）' : ''}`}
           </span>
           <div className="spacer" />
+          {!d && (
+            <button
+              className={`btn sm${webUpdateReady ? ' primary' : ''}`}
+              onClick={() => void applyWebUpdate()}
+              title="立即重新加载应用并获取服务器最新版本"
+            >
+              {webUpdateReady ? '立即刷新应用新版' : '刷新页面'}
+            </button>
+          )}
           <button
             className="btn sm"
             disabled={checking}
             onClick={async () => {
               setChecking(true);
               setUpdErr('');
+              setWebMsg('');
               try {
+                if (!d) {
+                  const res = await checkWebUpdate();
+                  if (res === 'update') setWebMsg('检测到服务器已部署新构建，点击“立即刷新应用新版”即可生效。');
+                  else if (res === 'latest') setWebMsg('当前页面已是服务器最新构建；若刚发布新版本，可点击“刷新页面”。');
+                }
                 const info = await checkForUpdates({ force: true });
                 setUpd(info);
               } catch (e) {
@@ -1748,11 +1768,16 @@ function GeneralSection() {
             {checking ? '检查中…' : '检查更新'}
           </button>
         </div>
+        {webMsg && (
+          <div className="hint" style={{ marginTop: 6 }}>
+            {webMsg}
+          </div>
+        )}
         {upd && (
           <div className="hint" style={{ marginTop: 6 }}>
             {upd.hasUpdate ? (
               <>
-                发现新版本 <b>v{upd.latest}</b> ·{' '}
+                GitHub 发现新版本 <b>v{upd.latest}</b> ·{' '}
                 <a href={upd.url} target="_blank" rel="noreferrer">
                   前往 GitHub Release 下载
                 </a>

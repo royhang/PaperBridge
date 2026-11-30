@@ -2153,12 +2153,16 @@ a {
   align-items: center;
   height: 22px;
   padding: 0 8px;
+  border: none;
   border-radius: 999px;
   background: var(--accent);
   color: var(--accent-fg);
+  font-family: inherit;
   font-size: 11.5px;
   font-weight: 600;
   text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
   margin-right: 4px;
 }
 .update-pill:hover {

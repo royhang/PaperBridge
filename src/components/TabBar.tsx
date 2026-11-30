@@ -4,6 +4,7 @@ import { db } from '../db/db';
 import { authorsShort } from '../library/format';
 import { desktop } from '../lib/desktop';
 import { openSettings } from '../lib/nav';
+import { usePwaInstall } from '../lib/pwa';
 import { toggleAppTheme, useResolvedDark, useSystemDark } from '../lib/theme';
 import { syncNow } from '../services/sync';
 import { checkForUpdates, type UpdateInfo } from '../services/update';
@@ -37,6 +38,8 @@ export function TabBar() {
   const blobProgress = useSync((s) => s.blobProgress);
   const syncErr = useSync((s) => s.lastError);
   const lastSyncAt = useSync((s) => s.lastSyncAt);
+  const webUpdateReady = usePwaInstall((s) => s.webUpdateReady);
+  const applyWebUpdate = usePwaInstall((s) => s.applyWebUpdate);
 
   const stripRef = useRef<HTMLDivElement>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -212,6 +215,15 @@ export function TabBar() {
 
       {/* Tab manager menu & global actions */}
       <div className="tabbar-actions">
+        {webUpdateReady && (
+          <button
+            className="update-pill"
+            onClick={() => void applyWebUpdate()}
+            title="服务器已部署新版本，点击立即刷新加载最新版"
+          >
+            有新版 · 刷新
+          </button>
+        )}
         {updateInfo?.hasUpdate && (
           <a
             className="update-pill hide-sm"

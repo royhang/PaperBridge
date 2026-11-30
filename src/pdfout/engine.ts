@@ -998,12 +998,13 @@ function showStep(content: ContentOp, index: number, graphics: GraphicsState, tm
   const [a, b, c, d] = basis
   const [horizontal, vertical] = [Math.hypot(a, b), Math.hypot(c, d)]
   const trm = compose(basis, [tfSize * horizontalScale, 0, 0, tfSize, 0, Ts])
-  const rotated = Math.abs(b) > 1e-8 * horizontal || Math.abs(c) > 1e-8 * vertical || (a < 0 && d < 0)
+  const horizontalBaseline = a > 0 && d > 0 && Math.abs(b) <= 1e-5 * horizontal && Math.abs(c) <= 0.6 * d
+  const rotated = !horizontalBaseline
   return {
     show: {
       index, owner, opIndex, id: `${owner}#${opIndex}`, fontObj,
       x: trm[4], y: trm[5], width: font.vertical ? -distance * vertical : distance * horizontal,
-      size: Math.hypot(trm[2], trm[3]), rotated, fontRes, baseFont: font.baseFont,
+      size: horizontalBaseline ? Math.abs(trm[3]) : Math.hypot(trm[2], trm[3]), rotated, fontRes, baseFont: font.baseFont,
       text, op, tfSize, state: { Tc, Tw, Tz, Ts, Tr, fill: [...fill] as Rgb }, trm, raw,
     },
     distance,

@@ -1,5 +1,8 @@
 import { desktop } from '../lib/desktop';
 
+declare const __APP_VERSION__: string | undefined;
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
+
 const REPO = 'royhang/PaperBridge';
 const CACHE_KEY = 'paperbridge-update-check';
 const CHECK_INTERVAL_MS = 12 * 3600_000;
@@ -32,7 +35,7 @@ export function isNewerVersion(latest: string, current: string): boolean {
 
 export async function checkForUpdates(opts: { force?: boolean } = {}): Promise<UpdateInfo | null> {
   const d = desktop();
-  const current = d?.version ?? '0.3.0';
+  const current = d?.version ?? APP_VERSION;
 
   if (!opts.force) {
     try {

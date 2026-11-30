@@ -298,3 +298,22 @@ describe('spaceGapOf', () => {
     expect(g).toBeLessThan(450)
   })
 })
+
+describe('synthetic oblique text vs rotated text', () => {
+  it('treats horizontal-baseline synthetic oblique text as upright with vertical size 10', async () => {
+    const doc = await PDFDocument.create()
+    const page = doc.addPage([400, 400])
+    const font = doc.embedStandardFont(StandardFonts.TimesRoman)
+    page.node.setFontDictionary(PDFName.of('F1'), font.ref)
+    append(page, [
+      'BT /F1 1 Tf 10 0 2.2 10 50 100 Tm (i) Tj',
+      '0 10 -10 0 120 100 Tm (turn90) Tj',
+      '7.07 7.07 -7.07 7.07 200 100 Tm (turn45) Tj ET',
+    ].join('\n'))
+    await doc.flush()
+    const [oblique, rot90, rot45] = readPageText(doc, 0).ops
+    expect(oblique).toMatchObject({ text: 'i', rotated: false, size: 10 })
+    expect(rot90.rotated).toBe(true)
+    expect(rot45.rotated).toBe(true)
+  })
+})

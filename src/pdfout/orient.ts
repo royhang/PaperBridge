@@ -72,8 +72,7 @@ export function orientPage(model: PageTextModel): { model: PageTextModel; frame:
     const trm = compose(frame, o.trm as Matrix);
     const [a, b, c, d] = trm;
     const h = Math.hypot(a, b);
-    const vert = Math.hypot(c, d);
-    return { ...o, x: trm[4], y: trm[5], trm, rotated: Math.abs(b) > 1e-6 * h || Math.abs(c) > 1e-6 * vert || a < 0 || d < 0 };
+    return { ...o, x: trm[4], y: trm[5], trm, rotated: !(a > 0 && d > 0 && Math.abs(b) <= 1e-5 * h && Math.abs(c) <= 0.6 * d) };
   });
   const rules: RuleOp[] = model.rules.map((r) => ({ ...r, ...boxOf(frame, r.x, r.y, r.w, r.h) }));
   const graphics: GraphicOp[] = model.graphics.map((g) => ({ ...g, ...boxOf(frame, g.x, g.y, g.w, g.h) }));

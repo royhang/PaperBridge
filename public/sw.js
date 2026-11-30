@@ -1,6 +1,6 @@
-// PaperBridge minimal PWA Service Worker (enables Android Chrome/Edge WebAPK installation
+// PaperBridge minimal PWA Service Worker (enables iPadOS/Android WebAPK installation
 // and fast repeat loads for hashed static assets, while keeping HTML & API always fresh).
-const CACHE_NAME = 'paperbridge-assets-v1';
+const CACHE_NAME = 'paperbridge-assets-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -24,6 +24,12 @@ self.addEventListener('fetch', (event) => {
   // Never intercept sync API or CORS proxy traffic
   if (url.pathname.startsWith('/api/') || url.pathname === '/proxy' || url.pathname === '/health') return;
 
+  // Bypass cache explicitly for PWA live version checks
+  if (url.searchParams.has('pb_check')) {
+    event.respondWith(fetch(req, { cache: 'no-store' }));
+    return;
+  }
+
   // Content-hashed build assets (/assets/*) and fonts can be served cache-first
   if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/fonts/')) {
     event.respondWith(
@@ -38,10 +44,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation / index.html / manifest: network-first with offline cache fallback
+  // Navigation / index.html / manifest: network-first bypassing HTTP disk cache, with offline fallback
   if (req.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('/index.html')) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-cache' })
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();

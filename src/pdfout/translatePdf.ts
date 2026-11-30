@@ -236,14 +236,30 @@ export function buildJob(block: Block): Job | string {
     });
   // ordinal suffixes ("1st", "2nd") are text, not superscript formulas
   const ordinal = (o: ShowOp, prev?: ShowOp) => /^(st|nd|rd|th)$/.test(o.text.trim()) && !!prev && /\d$/.test(prev.text) && o.x - (prev.x + prev.width) < size * 0.15;
+  const isOblique = (o: ShowOp) => Math.abs(o.trm[3]) > 0 && Math.abs(o.trm[2]) > 0.05 * Math.abs(o.trm[3]);
+  const COMMON_SHORT_WORD = /^(in|of|to|is|as|at|by|or|an|on|no|so|up|we|be|do|go|if|it|my|us|he|me)$/i;
   const formulaOps = new Set<ShowOp>();
   for (const l of lines) {
+    let totalChars = 0;
+    let obliqueChars = 0;
+    for (const o of l.ops) {
+      const n = o.text.replace(/\s/g, '').length;
+      if (!n) continue;
+      totalChars += n;
+      if (isOblique(o)) obliqueChars += n;
+    }
+    const mostlyOblique = obliqueChars >= totalChars * 0.5;
     // "10×" — a lone multiplication sign after a number reads as text (the translator keeps "10×")
     const times = (o: ShowOp, prev?: ShowOp) => /^[×]$/.test(o.text.trim()) && !!prev && /\d$/.test(prev.text.trim()) && !formulaOps.has(prev);
+    const obliqueVar = (o: ShowOp) => {
+      if (mostlyOblique || !isOblique(o)) return false;
+      const t = o.text.trim();
+      return /^\p{L}{1,2}$/u.test(t) && !COMMON_SHORT_WORD.test(t);
+    };
     const own = (o: ShowOp, i: number) =>
       !ordinal(o, l.ops[i - 1]) &&
       !times(o, l.ops[i - 1]) &&
-      (bases.has(o) || isMathFont(o.baseFont) || ICON_FONT.test(o.baseFont) || UNMAPPED.test(o.text.trim()) || (o.text === '' && o.width > 0) || SYMBOL.test(o.text.trim()) || ACCENT.test(o.text.trim()) || (!!o.text.trim() && script(o, l.baseline) && !(smallCaps && SC_TEXT.test(o.text) && onBase(o))));
+      (bases.has(o) || obliqueVar(o) || isMathFont(o.baseFont) || ICON_FONT.test(o.baseFont) || UNMAPPED.test(o.text.trim()) || (o.text === '' && o.width > 0) || SYMBOL.test(o.text.trim()) || ACCENT.test(o.text.trim()) || (!!o.text.trim() && script(o, l.baseline) && !(smallCaps && SC_TEXT.test(o.text) && onBase(o))));
     l.ops.forEach((o, i) => own(o, i) && formulaOps.add(o));
     // TeX sets digits, parentheses and operators of formulas in the text font: a short such run touching a
     // formula glyph belongs to it ("√(1 − β₂)", "(1 − β₁)") — words are separated by a real space and stay text
@@ -1232,7 +1248,7 @@ function renderInFrame(doc: PDFDocument, targetIndex: number, plan: PagePlan, tr
   const groups = new Map<string, typeof work>();
   for (const w of work) {
     const b = w.item.block;
-    if (b.kind !== 'cell' && b.kind !== 'label' && b.region !== 'algorithm') continue;
+    if ((b.kind !== 'cell' || b.region !== 'table') && b.kind !== 'label' && b.region !== 'algorithm') continue;
     const key = `${b.region === 'algorithm' ? 'algo' : b.kind}|${regionOf(b)}|${b.size.toFixed(1)}`;
     groups.set(key, [...(groups.get(key) ?? []), w]);
   }
