@@ -11,12 +11,12 @@ import { makeContext } from '../providers/http';
 import { parseApiSnippet } from '../providers/quickParse';
 import { LLM_KINDS, type ProviderConfig, type ProviderKind } from '../providers/types';
 import { ensureOk } from '../providers/sse';
-import { checkSyncServer, loginAccount, logoutAccount, registerAccount, syncNow } from '../services/sync';
+import { checkSyncServer, loginAccount, logoutAccount, registerAccount, syncNow, triggerPdfPrefetch } from '../services/sync';
 import { download } from '../services/export';
 import { describeError } from '../services/translate';
 import { APP_VERSION, checkForUpdates, type UpdateInfo } from '../services/update';
 import { DEFAULT_PROMPTS, defaultProxyUrl, useSettings, type PromptTemplates } from '../store/settings';
-import { useSync } from '../store/sync';
+import { useSync, type PdfPrefetchMode } from '../store/sync';
 import { useEscape } from '../lib/useEscape';
 import { Icon } from './Icon';
 
@@ -1356,6 +1356,34 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
               : '当前为局域网 HTTP 连接，浏览器禁用 WebCrypto 加密；文献、PDF、笔记与手写仍正常同步，API Key 请在当前设备「API 服务」中单独配置'}
           </span>
         </label>
+
+        <div className="field" style={{ marginTop: 12 }}>
+          <label>PDF 离线预缓存策略</label>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <select
+              className="select"
+              style={{ flex: '1 1 260px' }}
+              value={sync.pdfPrefetchMode ?? 'ondemand'}
+              onChange={(e) => {
+                const mode = e.target.value as PdfPrefetchMode;
+                sync.set({ pdfPrefetchMode: mode });
+                if (mode !== 'ondemand') triggerPdfPrefetch({ skipDelay: true });
+              }}
+            >
+              <option value="ondemand">按需下载（推荐：点开文献时再下载，最快不抢带宽、最省空间）</option>
+              <option value="recent">后台预缓存最近 5 篇（前台打开文献时自动让路）</option>
+              <option value="all">后台预缓存全库 PDF（前台打开文献时自动让路）</option>
+            </select>
+            <button className="btn sm" onClick={() => triggerPdfPrefetch({ forceAll: true, skipDelay: true })}>
+              立即缓存全库 PDF
+            </button>
+          </div>
+          {sync.blobProgress && (
+            <div className="hint" style={{ marginTop: 4 }}>
+              {sync.blobProgress}
+            </div>
+          )}
+        </div>
 
         <div className="hint" style={{ margin: '8px 0 12px', lineHeight: 1.6 }}>
           同步内容包括：文献题录、PDF 原文（SHA-256 去重）、多级分类、彩色标签、阅读进度、高亮笔记、双层手写笔迹、术语表、AI 对话与翻译缓存。网页版、Windows 桌面端、iPadOS 与安卓平板/手机登录同一账号即可实时互通。

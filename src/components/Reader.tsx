@@ -15,6 +15,7 @@ import { SidePanel } from './SidePanel';
 
 export function Reader({ docId, active = true }: { docId: string; active?: boolean }) {
   const [error, setError] = useState('');
+  const [loadMsg, setLoadMsg] = useState('');
   const pdf = useReader((s) => (s.docId === docId ? s.pdf : null));
   const title = useReader((s) => (s.docId === docId ? s.title : ''));
   const pendingPage = useTabs((s) => (s.pendingPage?.docId === docId ? s.pendingPage : null));
@@ -34,6 +35,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
     let cancelled = false;
     let freshTask: PDFLoadingTask | null = null;
     (async () => {
+      setLoadMsg('');
       const doc = await db.docs.get(docId);
       if (!doc || doc.deletedAt) {
         useTabs.getState().closeTab(docId);
@@ -43,11 +45,24 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       if (!loaded) {
         let blob = await db.blobs.get(docId);
         if (!blob && doc.hasPdf && doc.hash) {
-          await ensurePdfBlobDownloaded(docId);
+          setLoadMsg('正在从云端获取 PDF…');
+          await ensurePdfBlobDownloaded(docId, {
+            priority: 'foreground',
+            onProgress: (loadedBytes, totalBytes) => {
+              if (cancelled) return;
+              if (totalBytes > 0) {
+                const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+                setLoadMsg(`正在从云端下载 PDF… ${(loadedBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB (${pct}%)`);
+              } else if (loadedBytes > 0) {
+                setLoadMsg(`正在从云端下载 PDF… ${(loadedBytes / 1048576).toFixed(1)} MB`);
+              }
+            },
+          });
           if (cancelled) return;
           blob = await db.blobs.get(docId);
         }
         if (!blob) throw new Error('这个条目还没有 PDF。请回到「我的文库」，在右侧详情面板中「获取 PDF」或「附加 PDF」。');
+        if (!cancelled) setLoadMsg('正在解析 PDF…');
         const bytes = await blob.blob.arrayBuffer();
         if (cancelled) return;
         freshTask = openPdf(bytes);
@@ -58,6 +73,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         }
         setWarmPdf(docId, freshTask, loaded);
       }
+      if (!cancelled) setLoadMsg('');
       const snap = getReaderSnapshot(docId);
       const jump = useTabs.getState().consumePendingPage(docId);
       const start = jump ? jump - 1 : (snap?.currentPage ?? doc.lastPage);
@@ -159,7 +175,18 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       <Toolbar active={active} />
       <InkToolbar docId={docId} />
       <div className="reader-body">
-        {pdf ? <PdfView /> : <div className="viewer" style={{ display: 'grid', placeItems: 'center' }}><span className="spinner" /></div>}
+        {pdf ? (
+          <PdfView />
+        ) : (
+          <div className="viewer" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
+            <span className="spinner" />
+            {loadMsg && (
+              <div className="hint" style={{ marginTop: 10 }}>
+                {loadMsg}
+              </div>
+            )}
+          </div>
+        )}
         <SidePanel />
       </div>
       {active && <SelectionToolbar />}

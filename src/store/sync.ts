@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 
 export type TombstoneTable = 'docs' | 'collections' | 'notes' | 'inks' | 'glossary' | 'chats';
 export type SyncTable = TombstoneTable | 'translations';
+export type PdfPrefetchMode = 'ondemand' | 'recent' | 'all';
 
 export type TombstoneMap = Record<TombstoneTable, Record<string, number>>;
 export type DirtyMap = Record<SyncTable, string[]>;
@@ -39,6 +40,7 @@ export interface SyncStore {
   encKeyB64: string;
   syncSettings: boolean;
   autoSync: boolean;
+  pdfPrefetchMode: PdfPrefetchMode;
   settingsUpdatedAt: number;
   lastSyncAt: number;
   lastRevision: number;
@@ -72,6 +74,7 @@ export const useSync = create<SyncStore>()(
       encKeyB64: '',
       syncSettings: true,
       autoSync: true,
+      pdfPrefetchMode: 'ondemand',
       settingsUpdatedAt: 0,
       lastSyncAt: 0,
       lastRevision: 0,
@@ -155,6 +158,7 @@ export const useSync = create<SyncStore>()(
         encKeyB64: s.encKeyB64,
         syncSettings: s.syncSettings,
         autoSync: s.autoSync,
+        pdfPrefetchMode: s.pdfPrefetchMode,
         settingsUpdatedAt: s.settingsUpdatedAt,
         lastSyncAt: s.lastSyncAt,
         lastRevision: s.lastRevision,

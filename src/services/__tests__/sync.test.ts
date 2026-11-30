@@ -1,9 +1,9 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { db } from '../../db/db';
+import { db, type DocRecord } from '../../db/db';
 import { useSettings } from '../../store/settings';
 import { emptyDirty, emptyTombstones, useSync } from '../../store/sync';
-import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, loginAccount, logoutAccount } from '../sync';
+import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, loginAccount, logoutAccount, selectPrefetchCandidates, triggerPdfPrefetch } from '../sync';
 import { isNewerVersion } from '../update';
 
 describe('E2E sync encryption, account isolation, and update semver check', () => {
@@ -171,5 +171,218 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     expect(mergePayloads[0].collections).toEqual({});
     expect((await db.docs.toArray()).map((d) => d.id)).toEqual(['doc-bob']);
     expect(useSync.getState().lastAccountKey).toBe('https://sync.example.com|bob');
+  });
+
+  it('selects prefetch candidates by recency according to pdfPrefetchMode', () => {
+    const mk = (id: string, lastOpenedAt: number, addedAt: number, extra: Partial<DocRecord> = {}): DocRecord => ({
+      id,
+      title: id,
+      fileName: `${id}.pdf`,
+      size: 100,
+      pageCount: 1,
+      addedAt,
+      lastOpenedAt,
+      lastPage: 0,
+      hash: `hash-${id}`,
+      meta: { title: id, authors: [], type: 'article' },
+      metaSource: 'manual',
+      tags: [],
+      collectionIds: [],
+      starred: false,
+      status: 'unread',
+      hasPdf: true,
+      updatedAt: addedAt,
+      ...extra,
+    });
+    const docs = [
+      mk('d1', 100, 100),
+      mk('d2', 500, 100),
+      mk('d3', 0, 700),
+      mk('d4', 300, 100),
+      mk('d5', 600, 100),
+      mk('d6', 200, 100),
+      mk('d7', 400, 100),
+      mk('deleted', 999, 999, { deletedAt: 1000 }),
+      mk('nopdf', 999, 999, { hasPdf: false, hash: '' }),
+    ];
+    expect(selectPrefetchCandidates(docs, 'ondemand')).toEqual([]);
+    expect(selectPrefetchCandidates(docs, 'recent').map((d) => d.id)).toEqual(['d3', 'd5', 'd2', 'd7', 'd4']);
+    expect(selectPrefetchCandidates(docs, 'all').map((d) => d.id)).toEqual(['d3', 'd5', 'd2', 'd7', 'd4', 'd6', 'd1']);
+  });
+
+  it('skips background blob fetches in default ondemand mode and serves foreground download with progress', async () => {
+    const now = Date.now();
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'bob',
+      token: 'tok-bob',
+      pdfPrefetchMode: 'ondemand',
+    });
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]); // %PDF-1.4
+    const fetchedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.endsWith('/api/auth/login')) {
+        return new Response(JSON.stringify({ username: 'bob', token: 'tok-bob' }), { status: 200 });
+      }
+      if (url.endsWith('/api/sync/merge')) {
+        return new Response(
+          JSON.stringify({
+            mode: 'full',
+            revision: 1,
+            updatedAt: now,
+            missingBlobs: [],
+            state: {
+              revision: 1,
+              updatedAt: now,
+              docs: {
+                'doc-1': {
+                  id: 'doc-1',
+                  title: 'Synced Paper',
+                  fileName: 'p1.pdf',
+                  size: pdfBytes.byteLength,
+                  pageCount: 1,
+                  addedAt: now,
+                  lastOpenedAt: now,
+                  lastPage: 0,
+                  hash: 'a'.repeat(64),
+                  meta: { title: 'Synced Paper', authors: [], type: 'article' },
+                  metaSource: 'manual',
+                  tags: [],
+                  collectionIds: [],
+                  starred: false,
+                  status: 'unread',
+                  hasPdf: true,
+                  updatedAt: now,
+                },
+              },
+              collections: {},
+              notes: {},
+              inks: {},
+              glossary: {},
+              chats: {},
+              translations: {},
+              settings: null,
+              deleted: emptyTombstones(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/blobs/')) {
+        return new Response(pdfBytes, { status: 200, headers: { 'Content-Length': String(pdfBytes.byteLength) } });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    await loginAccount('https://sync.example.com', 'bob', 'pw');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fetchedUrls.some((u) => u.includes('/api/blobs/'))).toBe(false);
+
+    const progressCalls: Array<[number, number]> = [];
+    const ok = await ensurePdfBlobDownloaded('doc-1', {
+      priority: 'foreground',
+      onProgress: (loaded, total) => progressCalls.push([loaded, total]),
+    });
+    expect(ok).toBe(true);
+    expect(await db.blobs.get('doc-1')).toBeDefined();
+    expect(progressCalls.some(([l, t]) => l === pdfBytes.byteLength && t === pdfBytes.byteLength)).toBe(true);
+  });
+
+  it('preempts active background blob prefetch immediately when user opens a paper in the foreground', async () => {
+    const now = Date.now();
+    const bgHash = 'b'.repeat(64);
+    const fgHash = 'f'.repeat(64);
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'bob',
+      token: 'tok-bob',
+      lastAccountKey: 'https://sync.example.com|bob',
+      pdfPrefetchMode: 'all',
+    });
+    await db.docs.bulkPut([
+      {
+        id: 'doc-bg',
+        title: 'BG',
+        fileName: 'bg.pdf',
+        size: 100,
+        pageCount: 1,
+        addedAt: now,
+        lastOpenedAt: now + 100,
+        lastPage: 0,
+        hash: bgHash,
+        meta: { title: 'BG', authors: [], type: 'article' },
+        metaSource: 'manual',
+        tags: [],
+        collectionIds: [],
+        starred: false,
+        status: 'unread',
+        hasPdf: true,
+        updatedAt: now,
+      },
+      {
+        id: 'doc-fg',
+        title: 'FG',
+        fileName: 'fg.pdf',
+        size: 100,
+        pageCount: 1,
+        addedAt: now,
+        lastOpenedAt: now,
+        lastPage: 0,
+        hash: fgHash,
+        meta: { title: 'FG', authors: [], type: 'article' },
+        metaSource: 'manual',
+        tags: [],
+        collectionIds: [],
+        starred: false,
+        status: 'unread',
+        hasPdf: true,
+        updatedAt: now,
+      },
+    ]);
+
+    let bgFetchCount = 0;
+    let bgAborted = false;
+    let bgStartedResolve!: () => void;
+    const bgStarted = new Promise<void>((r) => {
+      bgStartedResolve = r;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith(bgHash)) {
+        bgFetchCount++;
+        if (bgFetchCount === 1) {
+          bgStartedResolve();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              bgAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(new Response(pdfBytes, { status: 200 }));
+      }
+      if (url.endsWith(fgHash)) {
+        return Promise.resolve(new Response(pdfBytes, { status: 200 }));
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+
+    triggerPdfPrefetch({ skipDelay: true });
+    await bgStarted;
+
+    // Opening doc-fg in foreground must abort doc-bg immediately and download doc-fg
+    const fgOk = await ensurePdfBlobDownloaded('doc-fg', { priority: 'foreground' });
+    expect(fgOk).toBe(true);
+    expect(bgAborted).toBe(true);
+    expect(await db.blobs.get('doc-fg')).toBeDefined();
+
+    // After foreground finishes, background cleanly resumes & caches doc-bg
+    await vi.waitFor(async () => {
+      expect(await db.blobs.get('doc-bg')).toBeDefined();
+    });
   });
 });

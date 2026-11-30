@@ -4,7 +4,7 @@ import { hasWebCryptoSubtle } from '../lib/sha256';
 import { useLibrary } from '../store/library';
 import { useReader } from '../store/reader';
 import { useSettings, type Settings } from '../store/settings';
-import { emptyDirty, emptyTombstones, useSync, type DirtyMap, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
+import { emptyDirty, emptyTombstones, useSync, type DirtyMap, type PdfPrefetchMode, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
 import { useTabs } from '../store/tabs';
 
 const SYNCED_SETTING_KEYS = [
@@ -121,17 +121,27 @@ async function maybeGzipJson(jsonText: string): Promise<{ body: BodyInit; gzippe
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ext = init.signal;
+  if (ext?.aborted) throw new DOMException('Aborted', 'AbortError');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const onExtAbort = () => controller.abort();
+  ext?.addEventListener('abort', onExtAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } catch (e) {
-    if ((e as Error)?.name === 'AbortError') {
-      throw new Error('网络请求超时，请检查网络连接后重试');
+    if ((e as Error)?.name === 'AbortError' || controller.signal.aborted) {
+      if (timedOut) throw new Error('网络请求超时，请检查网络连接后重试');
+      throw e instanceof Error ? e : new DOMException('Aborted', 'AbortError');
     }
     throw e;
   } finally {
     clearTimeout(timer);
+    ext?.removeEventListener('abort', onExtAbort);
   }
 }
 
@@ -195,6 +205,16 @@ export async function clearLocalWorkspace(): Promise<void> {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+  if (bgPrefetchTimer) {
+    clearTimeout(bgPrefetchTimer);
+    bgPrefetchTimer = null;
+  }
+  bgDownloadAbort?.abort();
+  bgDownloadAbort = null;
+  bgDownloadDocId = null;
+  foregroundDownloads = 0;
+  downloadListeners.clear();
+  wakeBgWaiters();
   rerunQueued = false;
   pendingMissingUploads.clear();
   inflightDownloads.clear();
@@ -427,55 +447,168 @@ function pickSyncedSettings(s: Settings): SyncedSettings {
   };
 }
 
+const RECENT_PREFETCH_LIMIT = 5;
+
 let inFlight: Promise<boolean> | null = null;
 let rerunQueued = false;
 let suppressHooks = false;
 let syncSessionEpoch = 0;
 let blobInFlight: Promise<void> | null = null;
+let foregroundDownloads = 0;
+let bgDownloadAbort: AbortController | null = null;
+let bgDownloadDocId: string | null = null;
+let bgPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
+const bgResumeWaiters: Array<() => void> = [];
+const downloadListeners = new Map<string, Set<(loaded: number, total: number) => void>>();
 const pendingMissingUploads = new Set<string>();
 const inflightDownloads = new Map<string, Promise<boolean>>();
 
-/** Download a single PDF blob on-demand (e.g. when user opens a synced paper before background blob sync reaches it). */
-export async function ensurePdfBlobDownloaded(docId: string): Promise<boolean> {
+function wakeBgWaiters() {
+  while (bgResumeWaiters.length) bgResumeWaiters.shift()?.();
+}
+
+function waitForForegroundIdle(): Promise<void> {
+  if (foregroundDownloads <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    bgResumeWaiters.push(resolve);
+  });
+}
+
+function notifyDownloadProgress(docId: string, loaded: number, total: number) {
+  const listeners = downloadListeners.get(docId);
+  if (!listeners) return;
+  for (const fn of listeners) fn(loaded, total);
+}
+
+export interface PdfDownloadOptions {
+  priority?: 'foreground' | 'background';
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/** Select candidate PDFs to prefetch in background sorted by recency (newest first). */
+export function selectPrefetchCandidates(docs: DocRecord[], mode: PdfPrefetchMode): DocRecord[] {
+  if (mode === 'ondemand') return [];
+  const valid = docs
+    .filter((d) => d.hasPdf && d.hash && !d.deletedAt)
+    .sort((a, b) => Math.max(b.lastOpenedAt || 0, b.addedAt || 0) - Math.max(a.lastOpenedAt || 0, a.addedAt || 0));
+  return mode === 'recent' ? valid.slice(0, RECENT_PREFETCH_LIMIT) : valid;
+}
+
+/** Download a single PDF blob with strict foreground priority (preempting any background prefetch). */
+export async function ensurePdfBlobDownloaded(docId: string, opts: PdfDownloadOptions = {}): Promise<boolean> {
   const existing = await db.blobs.get(docId);
   if (existing) return true;
   const doc = await db.docs.get(docId);
   const st = useSync.getState();
   if (!doc?.hasPdf || !doc.hash || !st.serverUrl || !st.token) return false;
-  const inflight = inflightDownloads.get(docId);
-  if (inflight) return inflight;
 
-  const epoch = syncSessionEpoch;
-  const task = (async () => {
-    try {
-      const dlRes = await fetchWithTimeout(
-        `${normalizeServerUrl(st.serverUrl)}/api/blobs/${doc.hash}`,
-        { headers: { Authorization: `Bearer ${st.token}` } },
-        120_000,
-      );
-      if (!dlRes.ok || epoch !== syncSessionEpoch) return false;
-      const buf = await dlRes.arrayBuffer();
-      if (epoch !== syncSessionEpoch) return false;
-      suppressHooks = true;
-      try {
-        await db.blobs.put({ id: doc.id, blob: new Blob([buf], { type: 'application/pdf' }) });
-      } finally {
-        suppressHooks = false;
-      }
-      return true;
-    } catch (e) {
-      console.warn('on-demand PDF download failed', docId, e);
-      return false;
-    } finally {
-      inflightDownloads.delete(docId);
+  const isForeground = (opts.priority ?? 'foreground') === 'foreground';
+  let listenerSet: Set<(loaded: number, total: number) => void> | undefined;
+  if (opts.onProgress) {
+    listenerSet = downloadListeners.get(docId) ?? new Set();
+    listenerSet.add(opts.onProgress);
+    downloadListeners.set(docId, listenerSet);
+  }
+  if (isForeground) {
+    foregroundDownloads++;
+    if (bgDownloadAbort && bgDownloadDocId && bgDownloadDocId !== docId) {
+      bgDownloadAbort.abort();
+      bgDownloadAbort = null;
+      bgDownloadDocId = null;
+    } else if (bgDownloadDocId === docId) {
+      // Promote already-running download of this exact doc instead of aborting & restarting it
+      bgDownloadAbort = null;
+      bgDownloadDocId = null;
     }
-  })();
-  inflightDownloads.set(docId, task);
-  return task;
+  }
+
+  try {
+    const existingTask = inflightDownloads.get(docId);
+    if (existingTask) return await existingTask;
+
+    const epoch = syncSessionEpoch;
+    const task = (async () => {
+      try {
+        const dlRes = await fetchWithTimeout(
+          `${normalizeServerUrl(st.serverUrl)}/api/blobs/${doc.hash}`,
+          { headers: { Authorization: `Bearer ${st.token}` }, signal: opts.signal },
+          120_000,
+        );
+        if (!dlRes.ok || epoch !== syncSessionEpoch) return false;
+
+        const total = Number(dlRes.headers.get('content-length') ?? 0) || 0;
+        let blob: Blob;
+        if (dlRes.body?.getReader) {
+          const reader = dlRes.body.getReader();
+          const chunks: Uint8Array<ArrayBuffer>[] = [];
+          let loaded = 0;
+          let lastEmit = 0;
+          try {
+            while (true) {
+              if (epoch !== syncSessionEpoch || opts.signal?.aborted) {
+                void reader.cancel().catch(() => {});
+                return false;
+              }
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+                copy.set(value);
+                chunks.push(copy);
+                loaded += value.byteLength;
+                const now = Date.now();
+                if (now - lastEmit >= 80) {
+                  lastEmit = now;
+                  notifyDownloadProgress(docId, loaded, total);
+                }
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          if (epoch !== syncSessionEpoch || opts.signal?.aborted) return false;
+          notifyDownloadProgress(docId, loaded, total || loaded);
+          blob = new Blob(chunks, { type: 'application/pdf' });
+        } else {
+          const buf = await dlRes.arrayBuffer();
+          if (epoch !== syncSessionEpoch || opts.signal?.aborted) return false;
+          notifyDownloadProgress(docId, buf.byteLength, total || buf.byteLength);
+          blob = new Blob([buf], { type: 'application/pdf' });
+        }
+
+        suppressHooks = true;
+        try {
+          await db.blobs.put({ id: doc.id, blob });
+        } finally {
+          suppressHooks = false;
+        }
+        return true;
+      } catch (e) {
+        if (!(!isForeground && opts.signal?.aborted)) {
+          console.warn('on-demand PDF download failed', docId, e);
+        }
+        return false;
+      } finally {
+        inflightDownloads.delete(docId);
+      }
+    })();
+    inflightDownloads.set(docId, task);
+    return await task;
+  } finally {
+    if (opts.onProgress && listenerSet) {
+      listenerSet.delete(opts.onProgress);
+      if (listenerSet.size === 0) downloadListeners.delete(docId);
+    }
+    if (isForeground) {
+      foregroundDownloads = Math.max(0, foregroundDownloads - 1);
+      if (foregroundDownloads === 0) wakeBgWaiters();
+    }
+  }
 }
 
-/** Upload/download missing PDF blobs in the background so large files never block fast metadata/ink sync. */
-function syncBlobsInBackground(missingUploads: string[]) {
+/** Upload missing blobs & run policy-controlled background PDF prefetch without starving foreground reads. */
+function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: boolean; skipDelay?: boolean } = {}) {
   for (const h of missingUploads) pendingMissingUploads.add(h);
   if (blobInFlight) return;
   const st0 = useSync.getState();
@@ -493,10 +626,11 @@ function syncBlobsInBackground(missingUploads: string[]) {
       const docByHash = new Map<string, DocRecord>();
       for (const d of localDocs) if (d.hasPdf && d.hash) docByHash.set(d.hash, d);
 
-      // 1. Upload missing blobs to server
+      // 1. Upload missing blobs to server (yielding to active foreground paper opens)
       const uploads = [...pendingMissingUploads];
       pendingMissingUploads.clear();
       for (let i = 0; i < uploads.length; i++) {
+        if (foregroundDownloads > 0) await waitForForegroundIdle();
         if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
         const h = uploads[i];
         const d = docByHash.get(h);
@@ -516,21 +650,54 @@ function syncBlobsInBackground(missingUploads: string[]) {
         }
       }
 
-      // 2. Download missing local PDFs
+      // 2. Policy-controlled background prefetch ('ondemand' | 'recent' | 'all')
+      const mode: PdfPrefetchMode = opts.forceAll ? 'all' : (useSync.getState().pdfPrefetchMode ?? 'ondemand');
+      const candidates = selectPrefetchCandidates(localDocs, mode);
       const missingLocal: DocRecord[] = [];
-      for (const d of localDocs) {
+      for (const d of candidates) {
         if (epoch !== syncSessionEpoch) return;
-        if (!d.hasPdf || !d.hash || d.deletedAt) continue;
         const exists = await db.blobs.get(d.id);
         if (!exists) missingLocal.push(d);
       }
+
+      if (missingLocal.length > 0 && !opts.skipDelay && !opts.forceAll) {
+        await new Promise<void>((resolve) => {
+          bgPrefetchTimer = setTimeout(() => {
+            bgPrefetchTimer = null;
+            resolve();
+          }, 3500);
+        });
+        if (epoch !== syncSessionEpoch) return;
+      }
+
       for (let i = 0; i < missingLocal.length; i++) {
+        if (foregroundDownloads > 0) {
+          if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
+          await waitForForegroundIdle();
+        }
         if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
+        if (!opts.forceAll && useSync.getState().pdfPrefetchMode === 'ondemand') return;
+
         const d = missingLocal[i];
-        useSync.getState().set({ blobProgress: `后台下载 PDF (${i + 1}/${missingLocal.length})…` });
-        await ensurePdfBlobDownloaded(d.id);
+        const ac = new AbortController();
+        bgDownloadAbort = ac;
+        bgDownloadDocId = d.id;
+        useSync.getState().set({ blobProgress: `后台预缓存 PDF (${i + 1}/${missingLocal.length})…` });
+        const ok = await ensurePdfBlobDownloaded(d.id, { priority: 'background', signal: ac.signal });
+        if (bgDownloadAbort === ac) {
+          bgDownloadAbort = null;
+          bgDownloadDocId = null;
+        }
+        // Preempted cleanly by a foreground open -> retry this item after foreground completes
+        if (!ok && ac.signal.aborted && epoch === syncSessionEpoch) i--;
       }
     } finally {
+      if (bgPrefetchTimer) {
+        clearTimeout(bgPrefetchTimer);
+        bgPrefetchTimer = null;
+      }
+      bgDownloadAbort = null;
+      bgDownloadDocId = null;
       if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
       blobInFlight = null;
       if (pendingMissingUploads.size > 0 && useSync.getState().token && epoch === syncSessionEpoch) {
@@ -538,6 +705,11 @@ function syncBlobsInBackground(missingUploads: string[]) {
       }
     }
   })();
+}
+
+/** Manually trigger PDF background prefetch (used when changing prefetch mode or caching the full library). */
+export function triggerPdfPrefetch(opts: { forceAll?: boolean; skipDelay?: boolean } = {}) {
+  syncBlobsInBackground([], opts);
 }
 
 export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
