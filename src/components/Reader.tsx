@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { db, uid, type HighlightColor } from '../db/db';
 import { inkStrokeLayer } from '../lib/ink';
+import { isTouchTabletOrMobile } from '../lib/perf';
 import { nextPdfTheme, resolvePdfTheme, useResolvedDark } from '../lib/theme';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
 import { invalidateTranslations, runFullText, stopFullText } from '../services/fulltext';
@@ -536,6 +537,7 @@ function SelectionToolbar() {
   const handoffTo = useReader((s) => s.handoffTo);
   const action = useSettings((s) => s.selectionAction);
   const ref = useRef<HTMLDivElement>(null);
+  const actedForRef = useRef<typeof sel>(null);
   if (!sel || !docId || action === 'none') return null;
 
   const done = () => {
@@ -543,25 +545,49 @@ function SelectionToolbar() {
     window.getSelection()?.removeAllRanges();
   };
 
-  const highlight = async (color: HighlightColor) => {
-    await db.notes.add({
+  const runOnce = (fn: () => void) => {
+    if (actedForRef.current === sel) return;
+    actedForRef.current = sel;
+    fn();
+  };
+
+  const bindTap = (fn: () => void) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      runOnce(fn);
+    },
+    onClick: (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      runOnce(fn);
+    },
+  });
+
+  const highlight = (color: HighlightColor) => {
+    const snap = { pageIndex: sel.pageIndex, layer: sel.layer, rects: sel.rects, quote: sel.text };
+    done();
+    void db.notes.add({
       id: uid(),
       docId,
-      pageIndex: sel.pageIndex,
-      ...(sel.layer === 'translated' ? { layer: 'translated' as const } : {}),
-      rects: sel.rects,
-      quote: sel.text,
+      pageIndex: snap.pageIndex,
+      ...(snap.layer === 'translated' ? { layer: 'translated' as const } : {}),
+      rects: snap.rects,
+      quote: snap.quote,
       color,
       comment: '',
       createdAt: Date.now(),
     });
-    done();
   };
 
-  // On touch (iPadOS / Android), place the toolbar BELOW the selection so it never collides with the native Copy/Search bar above.
-  const isTouch = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
-  const placeBelow = isTouch && sel.anchor.bottom !== undefined && sel.anchor.bottom < window.innerHeight - 96;
-  const top = placeBelow ? sel.anchor.bottom! + 12 : Math.max(88, sel.anchor.y);
+  // On touch (iPadOS / Android), place the toolbar clearly BELOW the selection teardrop handle grab zone
+  // so it never collides with either the native Copy/Search callout above or the bottom blue drag handle.
+  const isTouch = isTouchTabletOrMobile();
+  const placeBelow = isTouch && sel.anchor.bottom !== undefined && sel.anchor.bottom < window.innerHeight - 108;
+  const top = placeBelow
+    ? Math.min(window.innerHeight - 64, sel.anchor.bottom! + 28)
+    : Math.max(88, sel.anchor.y - (isTouch ? 18 : 0));
   const left = window.innerWidth < 460 ? window.innerWidth / 2 : Math.min(Math.max(sel.anchor.x, 168), window.innerWidth - 168);
   return (
     <div
@@ -573,10 +599,10 @@ function SelectionToolbar() {
       onTouchStart={(e) => e.stopPropagation()}
       onMouseUp={(e) => e.stopPropagation()}
     >
-      <button className="btn" onClick={() => (startJob(sel.text, 'translate', sel.pageIndex, sel.rects, sel.layer), done())}>
+      <button className="btn" {...bindTap(() => (startJob(sel.text, 'translate', sel.pageIndex, sel.rects, sel.layer), done()))}>
         <Icon name="translate" size={15} /> 翻译
       </button>
-      <button className="btn" onClick={() => (startJob(sel.text, 'explain', sel.pageIndex, sel.rects, sel.layer), done())}>
+      <button className="btn" {...bindTap(() => (startJob(sel.text, 'explain', sel.pageIndex, sel.rects, sel.layer), done()))}>
         <Icon name="sparkle" size={15} /> 解释
       </button>
       <div className="sep" style={{ width: 1, height: 18, background: 'var(--border)', margin: '0 4px' }} />
@@ -585,36 +611,36 @@ function SelectionToolbar() {
           跨页无法高亮
         </span>
       ) : (
-        COLORS.map((c) => <button key={c} className={`swatch ${c}`} title="高亮" onClick={() => void highlight(c)} />)
+        COLORS.map((c) => <button key={c} className={`swatch ${c}`} title="高亮" aria-label={`高亮 ${c}`} {...bindTap(() => highlight(c))} />)
       )}
       <div className="sep" style={{ width: 1, height: 18, background: 'var(--border)', margin: '0 4px' }} />
       <button
         className="btn"
         title="加入术语表"
-        onClick={() => {
+        {...bindTap(() => {
           handoffTo('glossary', sel.text, { pageIndex: sel.pageIndex, rects: sel.rects, layer: sel.layer });
           done();
-        }}
+        })}
       >
         术语
       </button>
       <button
         className="btn"
         title="就此提问"
-        onClick={() => {
+        {...bindTap(() => {
           handoffTo('chat', sel.text, { pageIndex: sel.pageIndex, rects: sel.rects, layer: sel.layer });
           done();
-        }}
+        })}
       >
         提问
       </button>
       <button
         className="icon-btn"
         title="复制"
-        onClick={() => {
+        {...bindTap(() => {
           void navigator.clipboard.writeText(sel.text);
           done();
-        }}
+        })}
       >
         <Icon name="copy" size={15} />
       </button>

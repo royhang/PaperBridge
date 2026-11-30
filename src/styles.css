@@ -548,6 +548,9 @@ a {
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   transform: translate(-50%, calc(-100% - 8px));
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .sel-toolbar .btn {
   height: 28px;
@@ -560,18 +563,37 @@ a {
   background: var(--bg-hover);
 }
 .swatch {
+  width: 26px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.swatch::before {
+  content: '';
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  border: 1px solid rgba(0, 0, 0, 0.15);
-  cursor: pointer;
-  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  transition: transform 0.1s;
 }
-.swatch.yellow { background: #ffd500; }
-.swatch.green { background: #50c878; }
-.swatch.blue { background: #50a0ff; }
-.swatch.pink { background: #ff6eaa; }
-.swatch.purple { background: #aa78ff; }
+.swatch:hover::before {
+  transform: scale(1.12);
+}
+.swatch:active::before {
+  transform: scale(0.92);
+}
+.swatch.yellow::before { background: #ffd500; }
+.swatch.green::before { background: #50c878; }
+.swatch.blue::before { background: #50a0ff; }
+.swatch.pink::before { background: #ff6eaa; }
+.swatch.purple::before { background: #aa78ff; }
 
 /* ---------- side panel ---------- */
 .side {
@@ -2831,6 +2853,10 @@ body {
     font-size: 13.5px;
   }
   .sel-toolbar .swatch {
+    width: 34px;
+    height: 36px;
+  }
+  .sel-toolbar .swatch::before {
     width: 22px;
     height: 22px;
   }
