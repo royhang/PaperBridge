@@ -16,6 +16,49 @@ interface InkLayerProps {
 
 type SafariTouch = Touch & { touchType?: 'direct' | 'stylus' };
 
+interface SavedInkProps {
+  strokes?: InkStroke[];
+  width: number;
+  height: number;
+  scale: number;
+}
+
+const SavedInkPaths = memo(function SavedInkPaths({ strokes, width, height, scale }: SavedInkProps) {
+  if (!strokes?.length) return null;
+  const hlStrokes = strokes.filter((s) => s.kind === 'highlighter');
+  const penStrokes = strokes.filter((s) => s.kind === 'pen');
+  return (
+    <>
+      <g className="ink-hl-group">
+        {hlStrokes.map((s) => (
+          <path
+            key={s.id}
+            d={pointsToSvgPath(s.points, width, height)}
+            stroke={s.color}
+            strokeWidth={renderStrokeWidth(s, scale)}
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
+      </g>
+      <g>
+        {penStrokes.map((s) => (
+          <path
+            key={s.id}
+            d={pointsToSvgPath(s.points, width, height)}
+            stroke={s.color}
+            strokeWidth={renderStrokeWidth(s, scale)}
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
+      </g>
+    </>
+  );
+});
+
 export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'original', disabled = false, width, height, scale, strokes }: InkLayerProps) {
   const inkTool = useReader((s) => s.inkTool);
   const penColor = useReader((s) => s.penColor);
@@ -24,14 +67,25 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
   const pencilOnly = useReader((s) => s.pencilOnly);
 
   const svgRef = useRef<SVGSVGElement>(null);
+  const draftPathRef = useRef<SVGPathElement | null>(null);
+  const rectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
   const activePointer = useRef<number | null>(null);
   const activePenRef = useRef(false);
   const erasingByStylusBtnRef = useRef(false);
   const draftRef = useRef<InkPoint[]>([]);
+  const draftRafRef = useRef(0);
+  const draftMetaRef = useRef<{ kind: 'pen' | 'highlighter'; color: string; width: number } | null>(null);
   const erasedRef = useRef<Set<string>>(new Set());
-  const [draft, setDraft] = useState<InkPoint[] | null>(null);
+  const [draftKind, setDraftKind] = useState<'pen' | 'highlighter' | null>(null);
 
   const interactive = !disabled && inkTool !== 'none';
+
+  useEffect(
+    () => () => {
+      if (draftRafRef.current) cancelAnimationFrame(draftRafRef.current);
+    },
+    [],
+  );
 
   // Cross-platform stylus palm rejection (iPadOS Apple Pencil + Android S-Pen / M-Pencil / Xiaomi Pen):
   // - Safari reports `touch.touchType === 'stylus'` on TouchEvent.
@@ -59,12 +113,33 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
     };
   }, [interactive, pencilOnly]);
 
-  const toNorm = (clientX: number, clientY: number): [number, number] | null => {
+  const measureRect = () => {
     const el = svgRef.current;
     if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const box = { left: r.left, top: r.top, width: r.width, height: r.height };
+    rectRef.current = box;
+    return box;
+  };
+
+  const toNorm = (clientX: number, clientY: number): [number, number] | null => {
+    const rect = rectRef.current ?? measureRect();
+    if (!rect || !rect.width || !rect.height) return null;
     return [(clientX - rect.left) / rect.width, (clientY - rect.top) / rect.height];
+  };
+
+  const scheduleDraftFlush = () => {
+    if (draftRafRef.current) return;
+    draftRafRef.current = requestAnimationFrame(() => {
+      draftRafRef.current = 0;
+      const node = draftPathRef.current;
+      const meta = draftMetaRef.current;
+      const pts = draftRef.current;
+      if (!node || !meta || !pts.length) return;
+      node.setAttribute('d', pointsToSvgPath(pts, width, height));
+      node.setAttribute('stroke-width', String(renderStrokeWidth({ ...meta, points: pts }, scale)));
+    });
   };
 
   const eraseAt = (nx: number, ny: number) => {
@@ -85,8 +160,12 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
     if (pencilOnly && e.pointerType === 'touch') return;
     if (activePointer.current !== null) return;
 
+    measureRect();
     const pt = toNorm(e.clientX, e.clientY);
-    if (!pt) return;
+    if (!pt) {
+      rectRef.current = null;
+      return;
+    }
 
     e.stopPropagation();
     activePointer.current = e.pointerId;
@@ -108,8 +187,15 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
 
     const p = e.pointerType === 'pen' ? e.pressure : 0.5;
     const start = appendInkPoint([], pt[0], pt[1], p, 0);
+    const kind = inkTool === 'highlighter' ? 'highlighter' : 'pen';
     draftRef.current = start;
-    setDraft(start);
+    draftMetaRef.current = {
+      kind,
+      color: kind === 'highlighter' ? hlColor : penColor,
+      width: kind === 'highlighter' ? 16 : penWidth,
+    };
+    setDraftKind(kind);
+    scheduleDraftFlush();
   };
 
   const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -133,7 +219,7 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
     }
     if (next !== draftRef.current) {
       draftRef.current = next;
-      setDraft(next);
+      scheduleDraftFlush();
     }
   };
 
@@ -141,6 +227,11 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
     if (activePointer.current !== e.pointerId) return;
     activePointer.current = null;
     activePenRef.current = false;
+    rectRef.current = null;
+    if (draftRafRef.current) {
+      cancelAnimationFrame(draftRafRef.current);
+      draftRafRef.current = 0;
+    }
     const wasStylusEraser = erasingByStylusBtnRef.current;
     erasingByStylusBtnRef.current = false;
     try {
@@ -153,10 +244,12 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
       return;
     }
     const pts = draftRef.current;
+    const meta = draftMetaRef.current;
     draftRef.current = [];
-    setDraft(null);
+    draftMetaRef.current = null;
+    setDraftKind(null);
     if (!pts.length) return;
-    const kind = inkTool === 'highlighter' ? 'highlighter' : 'pen';
+    const kind = meta?.kind ?? (inkTool === 'highlighter' ? 'highlighter' : 'pen');
     const stroke: InkStroke = {
       id: uid(),
       docId,
@@ -174,17 +267,11 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
   const hasSaved = !!strokes?.length;
   if (!interactive && !hasSaved) return null;
 
-  const hlStrokes = (strokes ?? []).filter((s) => s.kind === 'highlighter');
-  const penStrokes = (strokes ?? []).filter((s) => s.kind === 'pen');
-  const draftStroke =
-    draft && draft.length && (inkTool === 'pen' || inkTool === 'highlighter')
-      ? {
-          kind: inkTool,
-          color: inkTool === 'highlighter' ? hlColor : penColor,
-          width: inkTool === 'highlighter' ? 16 : penWidth,
-          points: draft,
-        }
-      : null;
+  const activeDraftColor = draftKind === 'highlighter' ? hlColor : penColor;
+  const activeDraftWidth = renderStrokeWidth(
+    { kind: draftKind === 'highlighter' ? 'highlighter' : 'pen', width: draftKind === 'highlighter' ? 16 : penWidth, points: draftRef.current },
+    scale,
+  );
 
   return (
     <svg
@@ -198,54 +285,31 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
       onPointerUp={finishStroke}
       onPointerCancel={finishStroke}
     >
-      {/* Highlighter strokes rendered underneath with multiply blend */}
-      <g className="ink-hl-group">
-        {hlStrokes.map((s) => (
+      <SavedInkPaths strokes={strokes} width={width} height={height} scale={scale} />
+      {draftKind === 'highlighter' && (
+        <g className="ink-hl-group">
           <path
-            key={s.id}
-            d={pointsToSvgPath(s.points, width, height)}
-            stroke={s.color}
-            strokeWidth={renderStrokeWidth(s, scale)}
+            ref={draftPathRef}
+            d={pointsToSvgPath(draftRef.current, width, height)}
+            stroke={activeDraftColor}
+            strokeWidth={activeDraftWidth}
             fill="none"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-        ))}
-        {draftStroke?.kind === 'highlighter' && (
-          <path
-            d={pointsToSvgPath(draftStroke.points, width, height)}
-            stroke={draftStroke.color}
-            strokeWidth={renderStrokeWidth(draftStroke, scale)}
-            fill="none"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        )}
-      </g>
-      {/* Crisp Apple Pencil / pen strokes */}
-      <g>
-        {penStrokes.map((s) => (
-          <path
-            key={s.id}
-            d={pointsToSvgPath(s.points, width, height)}
-            stroke={s.color}
-            strokeWidth={renderStrokeWidth(s, scale)}
-            fill="none"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        ))}
-        {draftStroke?.kind === 'pen' && (
-          <path
-            d={pointsToSvgPath(draftStroke.points, width, height)}
-            stroke={draftStroke.color}
-            strokeWidth={renderStrokeWidth(draftStroke, scale)}
-            fill="none"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        )}
-      </g>
+        </g>
+      )}
+      {draftKind === 'pen' && (
+        <path
+          ref={draftPathRef}
+          d={pointsToSvgPath(draftRef.current, width, height)}
+          stroke={activeDraftColor}
+          strokeWidth={activeDraftWidth}
+          fill="none"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      )}
     </svg>
   );
 });

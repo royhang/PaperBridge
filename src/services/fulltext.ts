@@ -126,6 +126,8 @@ function basePlan(sess: Session, pageIndex: number): Promise<PagePlan> {
       if (!src) return fallback('无法解析此 PDF 的内容');
       // a reference list continuing from the previous page is kept as original too
       const inReferences = pageIndex > 0 ? (await basePlan(sess, pageIndex - 1)).endsInReferences : false;
+      // yield a frame before synchronous content-stream layout analysis so scroll/UI stay responsive
+      await new Promise<void>((r) => setTimeout(r, 0));
       try {
         return mod.planPage(src, pageIndex, { inReferences });
       } catch (e) {

@@ -404,6 +404,8 @@ a {
 .viewer {
   flex: 1;
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   background: var(--viewer-bg);
   position: relative;
   min-width: 0;
@@ -422,6 +424,7 @@ a {
   background: #fff;
   box-shadow: var(--shadow);
   flex: none;
+  contain: layout style;
 }
 .page canvas.page-canvas {
   position: absolute;

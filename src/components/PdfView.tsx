@@ -1,5 +1,5 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { openPdf, pdfjs, sharedWorker, type PDFDocumentProxy } from '../pdf/loader';
 import { hydratePageFromCache, pageParagraphs, runFullText } from '../services/fulltext';
@@ -7,8 +7,9 @@ import type { Paragraph } from '../pdf/types';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { cleanSelectedText } from '../lib/text';
-import { filterPageInks } from '../lib/ink';
-import { filterPageNotes, resolveSelectionTarget } from '../lib/selection';
+import { inkStrokeLayer } from '../lib/ink';
+import { computeCanvasDpr, viewerRootMargin } from '../lib/perf';
+import { noteLayer, resolveSelectionTarget } from '../lib/selection';
 import { InkLayer } from './InkLayer';
 
 interface Size {
@@ -17,6 +18,8 @@ interface Size {
 }
 
 const PAGE_GAP = 14;
+const EMPTY_NOTES: NoteRecord[] = [];
+const EMPTY_INKS: InkStroke[] = [];
 
 
 export function PdfView() {
@@ -28,6 +31,7 @@ export function PdfView() {
   const setSelection = useReader((s) => s.setSelection);
   const scrollTarget = useReader((s) => s.scrollTarget);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pagesElRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<(HTMLDivElement | null)[]>([]);
   const transPageRefs = useRef<(HTMLDivElement | null)[]>([]);
   /** one row per page (original and/or translation) — used for scrolling and page tracking */
@@ -37,6 +41,7 @@ export function PdfView() {
   const [sizesReady, setSizesReady] = useState(false);
 
   // Page sizes at scale 1 (needed up front for layout / scroll positions).
+  // Probe large docs in batches of 8 after page 1 so page 1 renders immediately without worker contention.
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -44,13 +49,21 @@ export function PdfView() {
       const vp = first.getViewport({ scale: 1 });
       const guess = Array.from({ length: pdf.numPages }, () => ({ w: vp.width, h: vp.height }));
       if (!cancelled) setSizes(guess);
-      const all = await Promise.all(
-        Array.from({ length: pdf.numPages }, async (_, i) => {
-          const p = await pdf.getPage(i + 1);
-          const v = p.getViewport({ scale: 1 });
-          return { w: v.width, h: v.height };
-        }),
-      );
+      const all: Size[] = new Array(pdf.numPages);
+      all[0] = { w: vp.width, h: vp.height };
+      if (pdf.numPages > 10) await new Promise<void>((r) => setTimeout(r, 0));
+      for (let start = 1; start < pdf.numPages; start += 8) {
+        if (cancelled) return;
+        const end = Math.min(pdf.numPages, start + 8);
+        const batch = await Promise.all(
+          Array.from({ length: end - start }, async (_, k) => {
+            const p = await pdf.getPage(start + k + 1);
+            const v = p.getViewport({ scale: 1 });
+            return { w: v.width, h: v.height };
+          }),
+        );
+        for (let k = 0; k < batch.length; k++) all[start + k] = batch[k];
+      }
       if (!cancelled) {
         setSizes(all);
         setSizesReady(true);
@@ -64,22 +77,97 @@ export function PdfView() {
   const notes = useLiveQuery(() => db.notes.where('docId').equals(docId).toArray(), [docId]);
   const inks = useLiveQuery(() => db.inks.where('docId').equals(docId).toArray(), [docId]);
 
-  // ---- current page tracking
-  const onScroll = useCallback(() => {
-    const c = containerRef.current;
-    if (!c) return;
-    const probe = c.scrollTop + c.clientHeight * 0.35;
-    const refs = rowRefs.current;
-    let lo = 0;
-    let hi = refs.length - 1;
-    // binary search on offsetTop (pages are laid out vertically in order)
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      const el = refs[mid];
-      if (el && el.offsetTop <= probe) lo = mid;
-      else hi = mid - 1;
+  const notesByLayer = useMemo(() => {
+    const original = new Map<number, NoteRecord[]>();
+    const translated = new Map<number, NoteRecord[]>();
+    if (notes) {
+      for (const n of notes) {
+        const m = noteLayer(n) === 'translated' ? translated : original;
+        const list = m.get(n.pageIndex);
+        if (list) list.push(n);
+        else m.set(n.pageIndex, [n]);
+      }
     }
-    if (useReader.getState().currentPage !== lo) setCurrentPage(lo);
+    return { original, translated };
+  }, [notes]);
+
+  const inksByLayer = useMemo(() => {
+    const original = new Map<number, InkStroke[]>();
+    const translated = new Map<number, InkStroke[]>();
+    if (inks) {
+      for (const s of inks) {
+        const m = inkStrokeLayer(s) === 'translated' ? translated : original;
+        const list = m.get(s.pageIndex);
+        if (list) list.push(s);
+        else m.set(s.pageIndex, [s]);
+      }
+    }
+    return { original, translated };
+  }, [inks]);
+
+  // Single shared IntersectionObserver for all pages (avoids dozens of separate native observers on iPad)
+  const observerCallbacksRef = useRef<Map<Element, (v: boolean) => void>>(new Map());
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const observePage = useCallback((el: Element, cb: (v: boolean) => void) => {
+    let io = observerRef.current;
+    if (!io && containerRef.current) {
+      io = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) observerCallbacksRef.current.get(entry.target)?.(entry.isIntersecting);
+        },
+        { root: containerRef.current, rootMargin: viewerRootMargin() },
+      );
+      observerRef.current = io;
+    }
+    observerCallbacksRef.current.set(el, cb);
+    io?.observe(el);
+    return () => {
+      observerCallbacksRef.current.delete(el);
+      io?.unobserve(el);
+    };
+  }, []);
+
+  useEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observerCallbacksRef.current.clear();
+    },
+    [],
+  );
+
+  const registerOrigPage = useCallback((i: number, el: HTMLDivElement | null) => {
+    pageRefs.current[i] = el;
+  }, []);
+  const registerTransPage = useCallback((i: number, el: HTMLDivElement | null) => {
+    transPageRefs.current[i] = el;
+  }, []);
+
+  // ---- current page tracking (coalesced per animation frame)
+  const scrollRafRef = useRef(0);
+  useEffect(() => () => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+  }, []);
+
+  const onScroll = useCallback(() => {
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const c = containerRef.current;
+      if (!c) return;
+      const probe = c.scrollTop + c.clientHeight * 0.35;
+      const refs = rowRefs.current;
+      let lo = 0;
+      let hi = refs.length - 1;
+      // binary search on offsetTop (pages are laid out vertically in order)
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        const el = refs[mid];
+        if (el && el.offsetTop <= probe) lo = mid;
+        else hi = mid - 1;
+      }
+      if (useReader.getState().currentPage !== lo) setCurrentPage(lo);
+    });
   }, [setCurrentPage]);
 
   // ---- keep the reading position stable when zooming
@@ -96,6 +184,12 @@ export function PdfView() {
     [],
   );
   useLayoutEffect(() => {
+    const pagesEl = pagesElRef.current;
+    if (pagesEl) {
+      pagesEl.style.transform = '';
+      pagesEl.style.transformOrigin = '';
+      pagesEl.style.willChange = '';
+    }
     const a = anchorRef.current;
     const c = containerRef.current;
     const el = a && rowRefs.current[a.page];
@@ -142,41 +236,71 @@ export function PdfView() {
       const s = useReader.getState().scale;
       setScale(s * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
     };
+    let pinchActive = false;
     let pinchStartDist = 0;
     let pinchStartScale = 1;
     let pinchRaf = 0;
     let pendingScale = 0;
+    let pinchOrigin = '50% 50%';
     const distOf = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
+        pinchActive = true;
         pinchStartDist = distOf(e.touches);
         pinchStartScale = useReader.getState().scale;
+        pendingScale = pinchStartScale;
+        const el = pagesElRef.current;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          const ox = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+          const oy = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+          pinchOrigin = `${ox.toFixed(1)}px ${oy.toFixed(1)}px`;
+        }
       }
     };
     const onTouchMove = (e: TouchEvent) => {
-      if (e.touches.length !== 2 || !pinchStartDist) return;
+      if (!pinchActive || e.touches.length !== 2 || !pinchStartDist) return;
       e.preventDefault();
       const ratio = distOf(e.touches) / pinchStartDist;
-      pendingScale = pinchStartScale * ratio;
+      pendingScale = Math.max(0.5, Math.min(3, pinchStartScale * ratio));
       if (!pinchRaf) {
         pinchRaf = requestAnimationFrame(() => {
           pinchRaf = 0;
-          if (pendingScale) setScale(pendingScale);
+          const el = pagesElRef.current;
+          if (!el || !pinchActive) return;
+          el.style.transformOrigin = pinchOrigin;
+          el.style.willChange = 'transform';
+          el.style.transform = `scale(${pendingScale / pinchStartScale})`;
         });
       }
     };
     const onTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length < 2) pinchStartDist = 0;
+      if (!pinchActive || e.touches.length >= 2) return;
+      pinchActive = false;
+      pinchStartDist = 0;
+      if (pinchRaf) {
+        cancelAnimationFrame(pinchRaf);
+        pinchRaf = 0;
+      }
+      if (Math.abs(pendingScale - pinchStartScale) > 0.005) {
+        setScale(pendingScale);
+      } else if (pagesElRef.current) {
+        pagesElRef.current.style.transform = '';
+        pagesElRef.current.style.transformOrigin = '';
+        pagesElRef.current.style.willChange = '';
+      }
     };
     c.addEventListener('wheel', onWheel, { passive: false });
     c.addEventListener('touchstart', onTouchStart, { passive: true });
     c.addEventListener('touchmove', onTouchMove, { passive: false });
     c.addEventListener('touchend', onTouchEnd, { passive: true });
+    c.addEventListener('touchcancel', onTouchEnd, { passive: true });
     return () => {
       c.removeEventListener('wheel', onWheel);
       c.removeEventListener('touchstart', onTouchStart);
       c.removeEventListener('touchmove', onTouchMove);
       c.removeEventListener('touchend', onTouchEnd);
+      c.removeEventListener('touchcancel', onTouchEnd);
       if (pinchRaf) cancelAnimationFrame(pinchRaf);
     };
   }, [setScale]);
@@ -260,10 +384,11 @@ export function PdfView() {
         onMouseUp();
       }}
       onTouchEnd={() => {
-        setTimeout(() => readSelection(true), 120);
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) setTimeout(() => readSelection(true), 120);
       }}
     >
-      <div className="pages">
+      <div className="pages" ref={pagesElRef}>
         {sizes.map((sz, i) => (
           <div
             key={i}
@@ -274,32 +399,28 @@ export function PdfView() {
           >
             {viewMode !== 'translated' && (
               <PageView
-                ref={(el) => {
-                  pageRefs.current[i] = el;
-                }}
+                onRef={registerOrigPage}
+                observePage={observePage}
                 index={i}
                 size={sz}
                 scale={scale}
                 pdf={pdf}
                 docId={docId}
-                container={containerRef}
-                notes={filterPageNotes(notes, i, 'original')}
-                inks={filterPageInks(inks, i, 'original')}
+                notes={notesByLayer.original.get(i) ?? EMPTY_NOTES}
+                inks={inksByLayer.original.get(i) ?? EMPTY_INKS}
               />
             )}
             {viewMode !== 'original' && (
               <TransPageView
-                ref={(el) => {
-                  transPageRefs.current[i] = el;
-                }}
+                onRef={registerTransPage}
+                observePage={observePage}
                 index={i}
                 size={sz}
                 scale={scale}
                 pdf={pdf}
                 docId={docId}
-                container={containerRef}
-                notes={filterPageNotes(notes, i, 'translated')}
-                inks={filterPageInks(inks, i, 'translated')}
+                notes={notesByLayer.translated.get(i) ?? EMPTY_NOTES}
+                inks={inksByLayer.translated.get(i) ?? EMPTY_INKS}
               />
             )}
           </div>
@@ -315,13 +436,13 @@ interface PageProps {
   scale: number;
   pdf: PDFDocumentProxy;
   docId: string;
-  container: React.RefObject<HTMLDivElement | null>;
+  observePage: (el: Element, cb: (v: boolean) => void) => () => void;
+  onRef: (index: number, el: HTMLDivElement | null) => void;
   notes?: NoteRecord[];
   inks?: InkStroke[];
-  ref?: React.Ref<HTMLDivElement>;
 }
 
-const PageView = memo(function PageView({ index, size, scale, pdf, docId, container, notes, inks, ref }: PageProps) {
+const PageView = memo(function PageView({ index, size, scale, pdf, docId, observePage, onRef, notes, inks }: PageProps) {
   const holderRef = useRef<HTMLDivElement | null>(null);
   const canvasHolder = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
@@ -333,13 +454,8 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, contai
   useEffect(() => {
     const el = holderRef.current;
     if (!el) return;
-    const io = new IntersectionObserver(([e]) => setVisible(e.isIntersecting), {
-      root: container.current,
-      rootMargin: '1200px 0px',
-    });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [container]);
+    return observePage(el, setVisible);
+  }, [observePage]);
 
   useEffect(() => {
     if (!visible) {
@@ -355,11 +471,12 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, contai
     let cancelled = false;
     let renderTask: ReturnType<Awaited<ReturnType<PDFDocumentProxy['getPage']>>['render']> | null = null;
     let textLayer: InstanceType<typeof pdfjs.TextLayer> | null = null;
+    let tlTimer: ReturnType<typeof setTimeout> | null = null;
     (async () => {
       const page = await pdf.getPage(index + 1);
       if (cancelled) return;
       const vp = page.getViewport({ scale });
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const dpr = computeCanvasDpr(vp.width, vp.height);
       const canvas = document.createElement('canvas');
       canvas.className = 'page-canvas';
       canvas.width = Math.floor(vp.width * dpr);
@@ -381,6 +498,11 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, contai
 
       const tl = textRef.current;
       if (!tl) return;
+      await new Promise<void>((r) => {
+        tlTimer = setTimeout(r, 60);
+      });
+      tlTimer = null;
+      if (cancelled) return;
       const fresh = document.createElement('div');
       fresh.className = 'textLayer';
       textLayer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: fresh, viewport: vp });
@@ -394,16 +516,19 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, contai
     })().catch((e) => !cancelled && console.error('render page', index, e));
     return () => {
       cancelled = true;
+      if (tlTimer) clearTimeout(tlTimer);
       renderTask?.cancel();
       textLayer?.cancel();
     };
   }, [visible, scale, pdf, index]);
 
-  const setRefs = (el: HTMLDivElement | null) => {
-    holderRef.current = el;
-    if (typeof ref === 'function') ref(el);
-    else if (ref) (ref as React.RefObject<HTMLDivElement | null>).current = el;
-  };
+  const setRefs = useCallback(
+    (el: HTMLDivElement | null) => {
+      holderRef.current = el;
+      onRef(index, el);
+    },
+    [onRef, index],
+  );
 
   return (
     <div
@@ -503,13 +628,14 @@ type PageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
 function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, textHolder: HTMLElement | null, onDone: () => void): () => void {
   let cancelled = false;
   const vp = page.getViewport({ scale });
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const dpr = computeCanvasDpr(vp.width, vp.height);
   const canvas = document.createElement('canvas');
   canvas.className = 'page-canvas';
   canvas.width = Math.floor(vp.width * dpr);
   canvas.height = Math.floor(vp.height * dpr);
   const task = page.render({ canvas, viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined });
   let textLayer: InstanceType<typeof pdfjs.TextLayer> | null = null;
+  let tlTimer: ReturnType<typeof setTimeout> | null = null;
   (async () => {
     try {
       await task.promise;
@@ -521,6 +647,11 @@ function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, tex
     canvasHolder.replaceChildren(canvas);
     onDone();
     if (!textHolder) return;
+    await new Promise<void>((r) => {
+      tlTimer = setTimeout(r, 60);
+    });
+    tlTimer = null;
+    if (cancelled) return;
     const fresh = document.createElement('div');
     fresh.className = 'textLayer';
     textLayer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: fresh, viewport: vp });
@@ -533,6 +664,7 @@ function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, tex
   })().catch((e) => !cancelled && console.error('draw page', e));
   return () => {
     cancelled = true;
+    if (tlTimer) clearTimeout(tlTimer);
     task.cancel();
     textLayer?.cancel();
   };
@@ -545,16 +677,17 @@ const TransPageView = memo(function TransPageView({
   scale,
   pdf,
   docId,
-  container,
+  observePage,
+  onRef,
   notes,
   inks,
-  ref,
 }: PageProps) {
   const holderRef = useRef<HTMLDivElement | null>(null);
   const canvasHolder = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [rendered, setRendered] = useState(false);
+  const [transPage, setTransPage] = useState<PageProxy | null>(null);
   const st = useReader((s) => s.pageStates[index]);
   const running = useReader((s) => s.fullTextRunning);
   const transVersion = useReader((s) => s.transVersion);
@@ -567,10 +700,8 @@ const TransPageView = memo(function TransPageView({
   useEffect(() => {
     const el = holderRef.current;
     if (!el) return;
-    const io = new IntersectionObserver(([e]) => setVisible(e.isIntersecting), { root: container.current, rootMargin: '1200px 0px' });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [container]);
+    return observePage(el, setVisible);
+  }, [observePage]);
 
   // show cached translations without any API call
   useEffect(() => {
@@ -579,6 +710,26 @@ const TransPageView = memo(function TransPageView({
     void hydratePageFromCache(index).catch((e) => console.error('hydrate page', index, e));
   }, [visible, st, transVersion, index]);
 
+  // Effect A: open translated page PDF only when visible/bytes change (NOT on scale change)
+  useEffect(() => {
+    if (!visible || !bytes) {
+      setTransPage(null);
+      return;
+    }
+    let off = false;
+    const task = openPdf(bytes.slice(), sharedWorker());
+    (async () => {
+      const page = await (await task.promise).getPage(1);
+      if (!off) setTransPage(page);
+    })().catch((e) => !off && console.error('translated page open', index, e));
+    return () => {
+      off = true;
+      setTransPage(null);
+      void task.destroy();
+    };
+  }, [visible, bytes, index]);
+
+  // Effect B: draw & re-scale cached transPage without re-parsing PDF bytes
   useEffect(() => {
     const holder = canvasHolder.current;
     if (!visible || !holder || (!bytes && !showOriginal)) {
@@ -591,18 +742,21 @@ const TransPageView = memo(function TransPageView({
     }
     let cancel: (() => void) | null = null;
     let off = false;
-    const task = bytes ? openPdf(bytes.slice(), sharedWorker()) : null;
-    (async () => {
-      const page = task ? await (await task.promise).getPage(1) : await pdf.getPage(index + 1);
-      if (off) return;
-      cancel = drawPage(page, scale, holder, textRef.current, () => !off && setRendered(true));
-    })().catch((e) => !off && console.error('translated page', index, e));
+    if (showOriginal) {
+      void pdf.getPage(index + 1).then(
+        (page) => {
+          if (!off) cancel = drawPage(page, scale, holder, textRef.current, () => !off && setRendered(true));
+        },
+        (e) => !off && console.error('translated fallback page', index, e),
+      );
+    } else if (transPage) {
+      cancel = drawPage(transPage, scale, holder, textRef.current, () => !off && setRendered(true));
+    }
     return () => {
       off = true;
       cancel?.();
-      void task?.destroy();
     };
-  }, [visible, bytes, showOriginal, scale, pdf, index]);
+  }, [visible, bytes, transPage, showOriginal, scale, pdf, index]);
 
   let status: React.ReactNode = null;
   if (!st) status = running ? '排队中…' : '尚未翻译 · 点击上方「全文翻译」';
@@ -620,11 +774,13 @@ const TransPageView = memo(function TransPageView({
       </>
     );
 
-  const setRefs = (el: HTMLDivElement | null) => {
-    holderRef.current = el;
-    if (typeof ref === 'function') ref(el);
-    else if (ref) (ref as React.RefObject<HTMLDivElement | null>).current = el;
-  };
+  const setRefs = useCallback(
+    (el: HTMLDivElement | null) => {
+      holderRef.current = el;
+      onRef(index, el);
+    },
+    [onRef, index],
+  );
 
   return (
     <div

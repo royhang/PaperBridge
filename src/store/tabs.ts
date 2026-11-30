@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { maxWarmPdfs } from '../lib/perf';
 import type { PDFDocumentProxy, PDFLoadingTask } from '../pdf/loader';
 import type { PageState, ParaState, SideTab, ViewMode } from './reader';
 
@@ -35,7 +36,6 @@ interface WarmPdf {
   touchedAt: number;
 }
 
-const MAX_WARM_PDFS = 6;
 const warmPdfs = new Map<string, WarmPdf>();
 const snapshots = new Map<string, ReaderSnapshot>();
 let evictFullTextHook: ((docId: string) => void) | null = null;
@@ -55,7 +55,7 @@ export function setWarmPdf(docId: string, task: PDFLoadingTask, pdf: PDFDocument
   if (prev && prev.task !== task) void prev.task.destroy();
   warmPdfs.set(docId, { task, pdf, touchedAt: Date.now() });
   // Evict least-recently-used PDF beyond cap (never evicting the one just added)
-  if (warmPdfs.size > MAX_WARM_PDFS) {
+  if (warmPdfs.size > maxWarmPdfs()) {
     const activeDoc = useTabs.getState().active;
     const activeId = activeDoc.kind === 'doc' ? activeDoc.docId : null;
     const victim = [...warmPdfs.entries()]
