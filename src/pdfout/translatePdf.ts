@@ -971,32 +971,84 @@ export async function repairTranslations(plan: PagePlan, raw: string[], ctx: Tra
   const retry = plan.items
     .map((item, k) => ({ item, k, r: checkItem(item, raw[k], lang) }))
     .filter((x) => !x.r.ok && x.r.status !== 'identical' && raw[x.k] !== undefined && (!only || only.includes(x.k)));
-  const queue = [...retry];
+  if (!retry.length) return [];
+
+  // Group retry items that share the exact same (rule, hint) so a nomenclature/table page with several
+  // broken short items repairs them in compact batches instead of firing one HTTP request per line.
+  type RetryItem = (typeof retry)[number] & { rule: string | undefined; hint: string };
+  const groups = new Map<string, RetryItem[]>();
+  for (const x of retry) {
+    const count = itemFormulaCount(x.item);
+    const rule = count ? PLACEHOLDER_RULE : undefined;
+    const hint = retryHint(x.r.ok ? undefined : x.r.status, x.item.text, count);
+    const key = `${rule ?? ''}\0${hint}`;
+    const list = groups.get(key) ?? [];
+    list.push({ ...x, rule, hint });
+    groups.set(key, list);
+  }
+
+  const MAX_REPAIR_BATCH = 8;
+  const MAX_REPAIR_CHARS = 2400;
+  const batches: RetryItem[][] = [];
+  for (const list of groups.values()) {
+    let cur: RetryItem[] = [];
+    let chars = 0;
+    for (const item of list) {
+      if (cur.length && (cur.length >= MAX_REPAIR_BATCH || chars + item.item.text.length > MAX_REPAIR_CHARS)) {
+        batches.push(cur);
+        cur = [];
+        chars = 0;
+      }
+      cur.push(item);
+      chars += item.item.text.length;
+    }
+    if (cur.length) batches.push(cur);
+  }
+
+  const queue = [...batches];
   const worker = async () => {
-    for (let x = queue.shift(); x; x = queue.shift()) {
-      const { item, k } = x;
+    for (let batch = queue.shift(); batch; batch = queue.shift()) {
       throwIfAborted(ctx.signal);
       try {
         const opts = { ...ctx, extraRule: PLACEHOLDER_RULE };
-        const hint = retryHint(x.r.ok ? undefined : x.r.status, item.text, itemFormulaCount(item));
-        // the cache key is taken now: settings may change while the request runs
-        const commit = await cacheWriter(item.text, opts);
-        // without formulas the placeholder rule only invites the model to turn numbers into {vN} ("In 5" → "在{v0}中")
-        const rule = itemFormulaCount(item) ? PLACEHOLDER_RULE : undefined;
-        const t = await withRetry(() => translateText(item.text, { ...ctx, extraRule: rule, bypassCache: true, cacheWrite: false, hint, bulk: true, urgent: true }), ctx.signal);
+        const commits = await Promise.all(batch.map((x) => cacheWriter(x.item.text, opts)));
+        const { rule, hint } = batch[0];
+        let outputs: string[];
+        if (batch.length === 1) {
+          outputs = [
+            await withRetry(
+              () => translateText(batch[0].item.text, { ...ctx, extraRule: rule, bypassCache: true, cacheWrite: false, hint, bulk: true, urgent: true }),
+              ctx.signal,
+            ),
+          ];
+        } else {
+          outputs = await withRetry(
+            () =>
+              translateBatch(
+                batch.map((x) => x.item.text),
+                { ...ctx, extraRule: rule, bypassCache: true, cacheWrite: false, hint, bulk: true, urgent: true },
+              ),
+            ctx.signal,
+          );
+        }
         throwIfAborted(ctx.signal);
-        // strictly valid, or at least usable where the first attempt was not
-        if (checkItem(item, t, lang).ok || (checkItem(item, t, lang, true).ok && !checkItem(item, raw[k], lang, true).ok)) {
-          raw[k] = t;
-          await commit(t);
-        } else if (!raw[k]) raw[k] = t;
+        for (let i = 0; i < batch.length; i++) {
+          const { item, k } = batch[i];
+          const t = outputs[i];
+          if (!t) continue;
+          // strictly valid, or at least usable where the first attempt was not
+          if (checkItem(item, t, lang).ok || (checkItem(item, t, lang, true).ok && !checkItem(item, raw[k], lang, true).ok)) {
+            raw[k] = t;
+            await commits[i](t);
+          } else if (!raw[k]) raw[k] = t;
+        }
       } catch (e) {
         if ((e as Error)?.name === 'AbortError') throw e;
-        console.warn('retranslate failed', item.para.id, e);
+        console.warn('retranslate failed', batch.map((x) => x.item.para.id).join(','), e);
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, retry.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(3, batches.length) }, worker));
   return retry.map((x) => x.k);
 }
 
@@ -1369,10 +1421,32 @@ function closeGaps(work: { item: PageItem; layout: LayoutResult }[], plan: PageP
     ...diag.blocks.filter((d) => !movingIds.has(d.id)).map((d) => d.box),
     ...plan.regions.map((r) => r.box),
   ];
-  // something that stays put right beside a paragraph (a heading number, a margin note) pins it in place
+  // something that stays put right beside a paragraph (a heading number, a margin note) pins it in place;
+  // a short title/heading sitting directly above a table or figure (e.g. "Nomenclature") also stays anchored to it
   const pinned = (w: (typeof moving)[number]) => {
     const b = w.item.job.box;
-    return fixed.some((f) => f.y0 < b.top && f.y1 > b.top - b.h && Math.max(f.x0 - (b.x + b.w), b.x - f.x1) < w.item.job.size * 3 && Math.max(f.x0 - (b.x + b.w), b.x - f.x1) >= -0.5);
+    const besideFixed = fixed.some(
+      (f) =>
+        f.y0 < b.top &&
+        f.y1 > b.top - b.h &&
+        Math.max(f.x0 - (b.x + b.w), b.x - f.x1) < w.item.job.size * 3 &&
+        Math.max(f.x0 - (b.x + b.w), b.x - f.x1) >= -0.5,
+    );
+    if (besideFixed) return true;
+    if (w.item.block.kind === 'heading' || w.item.block.lines.length <= 2) {
+      const bottom = b.top - b.h;
+      if (
+        plan.regions.some(
+          (r) =>
+            bottom >= r.box.y1 - 2 &&
+            bottom - r.box.y1 <= w.item.job.size * 1.8 &&
+            Math.min(b.x + b.w, r.box.x1) - Math.max(b.x, r.box.x0) > 0,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
   for (let i = moving.length - 1; i >= 0; i--)
     if (pinned(moving[i])) {

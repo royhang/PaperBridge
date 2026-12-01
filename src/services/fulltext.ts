@@ -59,6 +59,9 @@ export async function waitWhilePaused(alive: () => boolean): Promise<void> {
 }
 
 const MAX_BATCH_CHARS = 3500;
+const SHORT_ITEM_CHARS = 120;
+const SHORT_BATCH_CHARS = 1800;
+const MAX_SHORT_BATCH_ITEMS = 20;
 
 export function evictFullTextSession(docId: string) {
   const s = sessions.get(docId);
@@ -343,18 +346,32 @@ export function pageDiagnostics(pageIndex: number): PageDiag | undefined {
   return docId ? sessions.get(docId)?.diags.get(pageIndex) : undefined;
 }
 
-function makeBatches<T extends { item: PageItem }>(entries: T[], size: number): T[][] {
+/**
+ * Pack items into LLM request batches. For pages with dozens of short entries (e.g. Nomenclature / tables),
+ * pack up to `min(20, size * 3)` short items within `SHORT_BATCH_CHARS` so a 70-line glossary translates in
+ * 4–5 requests instead of 12+, while strictly respecting `size === 1` when the user opted out of batching.
+ */
+export function makeBatches<T extends { item: { text: string } }>(entries: T[], size: number, maxItemsOverride?: number): T[][] {
+  const baseLimit = Math.max(1, size);
+  const shortLimit = baseLimit === 1 ? 1 : Math.min(MAX_SHORT_BATCH_ITEMS, baseLimit * 3);
+  const cap = maxItemsOverride !== undefined ? Math.max(1, maxItemsOverride) : Infinity;
   const out: T[][] = [];
   let cur: T[] = [];
   let chars = 0;
+  let allShort = true;
   for (const e of entries) {
-    if (cur.length && (cur.length >= size || chars + e.item.text.length > MAX_BATCH_CHARS)) {
+    const len = e.item.text.length;
+    const nextShort = allShort && len <= SHORT_ITEM_CHARS;
+    const itemLimit = Math.min(cap, nextShort && chars + len <= SHORT_BATCH_CHARS ? shortLimit : baseLimit);
+    if (cur.length && (cur.length >= itemLimit || chars + len > MAX_BATCH_CHARS)) {
       out.push(cur);
       cur = [];
       chars = 0;
+      allShort = true;
     }
     cur.push(e);
-    chars += e.item.text.length;
+    chars += len;
+    if (len > SHORT_ITEM_CHARS) allShort = false;
   }
   if (cur.length) out.push(cur);
   return out;
@@ -427,10 +444,11 @@ export async function runFullText(range?: { from: number; to: number }) {
         patch(Object.fromEntries(todo.flatMap((e) => paraIds(e.item).map((id) => [id, { status: 'pending' } as ParaState]))));
         pageProgress(plan);
         // while the queue is short (the first page, "仅本页") a page is split so every request slot has work —
-        // requests are output-bound, so three small batches finish about three times sooner than one big one
+        // requests are output-bound, so three parallel batches finish about three times sooner than one big one
         const conc = Math.max(1, Math.min(3, s.concurrency));
-        const size = queue.length < conc ? Math.max(1, Math.min(s.batchSize, Math.ceil(todo.length / conc))) : Math.max(1, s.batchSize);
-        queue.push(...makeBatches(todo, size));
+        const baseSize = Math.max(1, s.batchSize);
+        const fanoutCap = queue.length < conc ? Math.max(1, Math.ceil(todo.length / conc)) : undefined;
+        queue.push(...makeBatches(todo, baseSize, fanoutCap));
       }
     } finally {
       producerDone = true;

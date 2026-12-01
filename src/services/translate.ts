@@ -252,11 +252,11 @@ export async function cacheWriter(text: string, opts: TranslateOpts): Promise<(r
 
 // ---------------------------------------------------------------- batches (full-text mode)
 
-const SEG_RE = /<seg id="?(\d+)"?>([\s\S]*?)<\/seg>/g;
+const SEG_RE = /<seg id="?(\d+)"?>((?:(?!<seg\b)[\s\S])*?)<\/seg>/g;
 
 export function buildBatchUserMessage(texts: string[]): string {
   return (
-    `Translate each <seg> independently. Reply with exactly ${texts.length} <seg> elements with the same ids, and nothing else.\n\n` +
+    `Translate the following consecutive segments from the same academic paper. Keep domain terminology consistent across segments, translate every clause accurately without omitting words, and preserve all placeholders like {v0} and tags like <s1>…</s1>. Reply with exactly ${texts.length} <seg> elements with the same ids, and nothing else.\n\n` +
     texts.map((t, i) => `<seg id="${i + 1}">${t}</seg>`).join('\n')
   );
 }
@@ -273,6 +273,24 @@ export function parseBatchReply(reply: string, n: number): string[] | null {
     out[idx] = value;
   }
   return seen.size === n ? out : null;
+}
+
+/**
+ * Partial recovery when an LLM breaks 1–2 <seg> tags in a batch: keeps every valid, unique id 1..n
+ * and marks only missing, empty, or duplicated ids as null so only those segments need fallback requests.
+ */
+export function parseBatchReplyPartial(reply: string, n: number): (string | null)[] {
+  const out: (string | null)[] = new Array(n).fill(null);
+  const counts = new Map<number, number>();
+  for (const m of reply.matchAll(SEG_RE)) {
+    const idx = Number(m[1]) - 1;
+    if (idx < 0 || idx >= n) continue;
+    const c = (counts.get(idx) ?? 0) + 1;
+    counts.set(idx, c);
+    const value = m[2].trim();
+    out[idx] = c === 1 && value ? value : null;
+  }
+  return out;
 }
 
 export class StallError extends Error {
@@ -319,9 +337,17 @@ export function stallGuard(parent?: AbortSignal, firstMs = 90_000, idleMs = 45_0
   };
 }
 
-async function llmCollect(snap: Snapshot, provider: LLMProvider, user: string, promptText: string, signal?: AbortSignal, onDelta?: (full: string) => void) {
+async function llmCollect(
+  snap: Snapshot,
+  provider: LLMProvider,
+  user: string,
+  promptText: string,
+  signal?: AbortSignal,
+  onDelta?: (full: string) => void,
+  hint?: string,
+) {
   const messages: ChatMessage[] = [
-    { role: 'system', content: buildSystemPrompt(snap, promptText) },
+    { role: 'system', content: buildSystemPrompt(snap, promptText) + (hint ? `\n- ${hint}` : '') },
     { role: 'user', content: user },
   ];
   const guard = stallGuard(signal);
@@ -366,11 +392,14 @@ export class EmptyTranslationError extends Error {
  * uncached segments are sent in one request with <seg> markers; if the model
  * breaks the format we fall back to one request per segment. Bulk by default (`bulk: false` opts out).
  */
-export async function translateBatch(texts: string[], opts: TranslateOpts): Promise<string[]> {
+export async function translateBatch(
+  texts: string[],
+  opts: TranslateOpts & { bypassCache?: boolean; hint?: string; cacheWrite?: boolean },
+): Promise<string[]> {
   const snap = await snapshot(opts);
   const { provider } = snap;
   const keys = await Promise.all(texts.map((t) => cacheKey(snap, t)));
-  const cached = await db.translations.bulkGet(keys);
+  const cached = opts.bypassCache ? keys.map(() => undefined) : await db.translations.bulkGet(keys);
   const results: string[] = cached.map((c) => c?.result ?? '');
   const todo = texts.map((_, i) => i).filter((i) => !results[i]);
   if (!todo.length) return results;
@@ -383,24 +412,32 @@ export async function translateBatch(texts: string[], opts: TranslateOpts): Prom
   if (provider.type === 'mt') {
     translated = await inSlot(opts, () => stallGuard(opts.signal).run((signal) => provider.translate({ texts: todoTexts, from: snap.from, to: snap.to, signal })));
   } else if (todoTexts.length === 1) {
-    translated = [await inSlot(opts, () => llmCollect(snap, provider, todoTexts[0], todoTexts[0], opts.signal))];
+    translated = [await inSlot(opts, () => llmCollect(snap, provider, todoTexts[0], todoTexts[0], opts.signal, undefined, opts.hint))];
   } else {
     const emit = opts.onSegment;
     const stream = emit && segmentStream(todoTexts.length, (j, t) => emit(todo[j], t));
-    const reply = await inSlot(opts, () => llmCollect(snap, provider, buildBatchUserMessage(todoTexts), todoTexts.join('\n'), opts.signal, stream));
+    const reply = await inSlot(opts, () => llmCollect(snap, provider, buildBatchUserMessage(todoTexts), todoTexts.join('\n'), opts.signal, stream, opts.hint));
     const parsed = parseBatchReply(reply, todoTexts.length);
-    // the model broke the <seg> format: one request per segment, in parallel (as many as the slots allow)
-    translated =
-      parsed ??
-      (await Promise.all(
-        todoTexts.map((t, j) =>
+    if (parsed) {
+      translated = parsed;
+    } else {
+      // Partial recovery: preserve every valid unique <seg> and only re-request the segments that actually broke.
+      const partial = parseBatchReplyPartial(reply, todoTexts.length);
+      const missing = partial.map((v, j) => (v ? -1 : j)).filter((j) => j >= 0);
+      const filled = await Promise.all(
+        missing.map((j) =>
           inSlot(opts, async () => {
-            const out = await llmCollect(snap, provider, t, t, opts.signal);
+            const out = await llmCollect(snap, provider, todoTexts[j], todoTexts[j], opts.signal, undefined, opts.hint);
             if (out) emit?.(todo[j], out);
             return out;
           }),
         ),
-      ));
+      );
+      translated = partial.map((v) => v ?? '');
+      missing.forEach((j, k) => {
+        translated[j] = filled[k];
+      });
+    }
   }
   if (translated.some((t) => !t?.trim())) throw new EmptyTranslationError();
   const now = Date.now();
@@ -408,7 +445,7 @@ export async function translateBatch(texts: string[], opts: TranslateOpts): Prom
   for (let j = 0; j < todo.length; j++) {
     const idx = todo[j];
     results[idx] = translated[j];
-    if (results[idx].trim()) {
+    if (opts.cacheWrite !== false && results[idx].trim()) {
       records.push({ key: keys[idx], source: texts[idx], result: results[idx], docId: opts.docId, createdAt: now });
     }
   }

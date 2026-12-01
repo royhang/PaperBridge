@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { PageTextModel, ShowOp } from '../engine';
+import type { PageTextModel, RuleOp, ShowOp } from '../engine';
 import { analyzePage, findGutters } from '../layout';
 import { buildJob, type Job } from '../translatePdf';
 
@@ -29,7 +29,7 @@ function makeOp(text: string, x: number, y: number, extra: Partial<ShowOp> = {})
   };
 }
 
-function makeModel(ops: ShowOp[]): PageTextModel {
+function makeModel(ops: ShowOp[], extra: Partial<PageTextModel> = {}): PageTextModel {
   return {
     pageIndex: 0,
     rotate: 0,
@@ -38,6 +38,7 @@ function makeModel(ops: ShowOp[]): PageTextModel {
     rules: [],
     graphics: [],
     formUses: {},
+    ...extra,
   };
 }
 
@@ -326,5 +327,97 @@ describe('Nomenclature / borderless key-value tables', () => {
     const prose = layout.blocks.find((x) => x.kind === 'body' && x.lines[0].text.startsWith('We define'));
     expect(prose).toBeDefined();
     expect(prose!.translate).toBe(true);
+  });
+
+  it('protects symbol keys and separates rows inside ruled/shaded Nomenclature boxes', () => {
+    // Reproduces Elsevier / ChERD Page-2 grey Nomenclature box bounded by top and bottom rules.
+    const rules: RuleOp[] = [
+      { index: 1, x: 308, y: 245, w: 256, h: 0.6 },
+      { index: 2, x: 308, y: 80, w: 256, h: 0.6 },
+    ];
+    const ops: ShowOp[] = [
+      // Title sitting right above the top rule
+      makeOp('Nomenclature', 402, 248, { size: 9, baseFont: 'Times-Bold', width: 64 }),
+      // Subheading inside box
+      makeOp('Indices/Sets', 312, 232, { size: 8.5, baseFont: 'Times-Bold', width: 52 }),
+      // Key-value rows inside the ruled box (with spaces around ∈, plus short acronyms IC / IF_j / IP)
+      makeOp('g', 312, 220, { size: 8.5, baseFont: 'CMMI8', width: 5 }),
+      makeOp('∈', 320, 220, { size: 8.5, baseFont: 'CMSY8', width: 6 }),
+      makeOp('CT', 329, 220, { size: 8.5, width: 12 }),
+      makeOp('charging tanks', 372, 220, { size: 8.5, width: 62 }),
+
+      makeOp('i', 312, 208, { size: 8.5, baseFont: 'CMMI8', width: 4 }),
+      makeOp('∈', 319, 208, { size: 8.5, baseFont: 'CMSY8', width: 6 }),
+      makeOp('I', 328, 208, { size: 8.5, width: 5 }),
+      makeOp('materials', 372, 208, { size: 8.5, width: 40 }),
+
+      makeOp('j', 312, 196, { size: 8.5, baseFont: 'CMMI8', width: 4 }),
+      makeOp('∈', 319, 196, { size: 8.5, baseFont: 'CMSY8', width: 6 }),
+      makeOp('J', 328, 196, { size: 8.5, width: 6 }),
+      makeOp('refining units', 372, 196, { size: 8.5, width: 56 }),
+
+      makeOp('v', 312, 184, { size: 8.5, baseFont: 'CMMI8', width: 5 }),
+      makeOp('∈', 320, 184, { size: 8.5, baseFont: 'CMSY8', width: 6 }),
+      makeOp('V', 329, 184, { size: 8.5, width: 6 }),
+      makeOp('crude oil vessels', 372, 184, { size: 8.5, width: 70 }),
+
+      makeOp('IC', 312, 172, { size: 8.5, width: 10 }),
+      makeOp('set of component oils', 372, 172, { size: 8.5, width: 88 }),
+
+      makeOp('IF', 312, 160, { size: 8.5, width: 10 }),
+      makeOp('j', 322, 158, { size: 6, baseFont: 'CMMI6', width: 3 }),
+      makeOp('set of feed streams of unit j', 372, 160, { size: 8.5, width: 112 }),
+
+      makeOp('IP', 312, 148, { size: 8.5, width: 10 }),
+      makeOp('set of final products', 372, 148, { size: 8.5, width: 82 }),
+    ];
+
+    const layout = analyzePage(makeModel(ops, { rules }), { pageIndex: 1 });
+    expect(layout.regions.some((r) => r.kind === 'table')).toBe(true);
+
+    // All 7 symbol keys inside the ruled Nomenclature box must stay untouched (translate === false)
+    for (const sym of ['g ∈ CT', 'i ∈ I', 'j ∈ J', 'v ∈ V', 'IC', 'IF', 'IP']) {
+      const b = layout.blocks.find((x) => x.region === 'table' && x.lines.some((l) => l.text.includes(sym)));
+      expect(b, sym).toBeDefined();
+      expect(b!.translate, sym).toBe(false);
+    }
+
+    // Indices/Sets + all 7 definitions stay as 8 separate translatable cells (never merged across rows)
+    const cells = layout.blocks.filter((x) => x.region === 'table' && x.kind === 'cell');
+    expect(cells.length).toBe(8);
+    expect(cells.map((c) => c.lines.map((l) => l.text).join(' '))).toEqual(
+      expect.arrayContaining([
+        'Indices/Sets',
+        'charging tanks',
+        'materials',
+        'refining units',
+        'crude oil vessels',
+        'set of component oils',
+        'set of feed streams of unit j',
+        'set of final products',
+      ]),
+    );
+  });
+
+  it('does not merge body rows of a text-only ruled table as multi-line headers', () => {
+    const rules: RuleOp[] = [
+      { index: 1, x: 50, y: 500, w: 300, h: 0.6 },
+      { index: 2, x: 50, y: 480, w: 300, h: 0.6 }, // midrule under header
+      { index: 3, x: 50, y: 420, w: 300, h: 0.6 },
+    ];
+    const ops: ShowOp[] = [
+      makeOp('Component', 60, 486, { size: 9, baseFont: 'Times-Bold', width: 60 }),
+      makeOp('Description', 180, 486, { size: 9, baseFont: 'Times-Bold', width: 60 }),
+      makeOp('Encoder', 60, 466, { size: 9, width: 42 }),
+      makeOp('Extracts visual features', 180, 466, { size: 9, width: 110 }),
+      makeOp('Decoder', 60, 455, { size: 9, width: 42 }),
+      makeOp('Generates target tokens', 180, 455, { size: 9, width: 110 }),
+      makeOp('Loss', 60, 444, { size: 9, width: 24 }),
+      makeOp('Optimizes cross entropy', 180, 444, { size: 9, width: 110 }),
+    ];
+    const layout = analyzePage(makeModel(ops, { rules }), { pageIndex: 0 });
+    const cells = layout.blocks.filter((x) => x.region === 'table' && x.kind === 'cell');
+    // 2 header cells + 6 body cells = 8 distinct cells (no body rows merged together!)
+    expect(cells.length).toBe(8);
   });
 });

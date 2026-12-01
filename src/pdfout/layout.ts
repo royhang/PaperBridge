@@ -516,6 +516,16 @@ function dominantColor(ops: ShowOp[]): Rgb {
 }
 
 const KV_SKIP_KEY = /^(?:\[\d{1,4}\]|[•◦▪▫■●○‣⁃∙➢►▶◆◇])/u;
+const NOMENCLATURE_TITLE = /^(?:nomenclature|notation|symbols?|abbreviations?|list\s+of\s+symbols?)$/i;
+const SYMBOL_KEY_CHARS = /[∈∉⊂⊆∪∩≤≥≠≈∞∑∏∫∂∇α-ωΑ-Ω_]/;
+
+function isNomenclatureSymbolKey(l: Line): boolean {
+  const t = l.text.trim();
+  if (!t) return false;
+  if (l.math > 0 || t.length <= 3 || SYMBOL_KEY_CHARS.test(t)) return true;
+  if (/^[A-Z][A-Z0-9_,'’\-–/]{0,6}$/.test(t)) return true;
+  return l.ops.some((o) => o.size < l.size * 0.8 || Math.abs(o.y - l.baseline) > l.size * 0.18);
+}
 
 /**
  * Detect borderless key-value / nomenclature lists: aligned columns where a narrow symbol key
@@ -550,7 +560,7 @@ function detectNomenclature(
       if (k.x1 >= v.x0 - minS * 0.4) continue;
       if (k.x1 - k.x0 >= pageW * 0.22 || v.x0 - k.x0 >= pageW * 0.28) continue;
       const kt = k.text.trim();
-      if (!kt || kt.split(/\s+/).length > 3 || KV_SKIP_KEY.test(kt)) continue;
+      if (!kt || kt.split(/\s+/).length > 4 || KV_SKIP_KEY.test(kt)) continue;
       const blocked = lines.some(
         (o) =>
           o !== k &&
@@ -743,11 +753,109 @@ export function analyzePage(model: PageTextModel, ctx: LayoutContext): PageLayou
     const lines = joinColumnPieces(buildLines(ops, { gap: 0.45, minGap: 2.2 }));
     const rows = [...new Set(lines.map((l) => Math.round(l.baseline * 2) / 2))].sort((a, b) => b - a);
     const numericRow = rows.find((y) => lines.filter((l) => Math.abs(l.baseline - y) < 1 && NUMERIC.test(l.text)).length >= 2);
+
+    // Ruled/shaded Nomenclature boxes (e.g. Elsevier/ChERD grey Nomenclature boxes with top/bottom rules)
+    // land inside inTable; protect their symbol keys and keep each definition separate instead of table-merging.
+    if (numericRow === undefined) {
+      const flowLines = buildLines(ops, { gap: 1.45, minGap: 6, weak: 0.8 });
+      const tabKv = detectNomenclature(flowLines, vx1 - vx0);
+      if (tabKv.kvValueStarts.size >= 3 && tabKv.kvKeys.size >= 3) {
+        const hasNomenTitle = usable.some(
+          (o) =>
+            NOMENCLATURE_TITLE.test(o.text.trim()) &&
+            o.y <= tab.box.y1 + 25 &&
+            o.y >= tab.box.y0 &&
+            o.x >= tab.box.x0 - 20 &&
+            o.x <= tab.box.x1 + 20,
+        );
+        const symbolKeyCount = [...tabKv.kvKeys].filter(isNomenclatureSymbolKey).length;
+        if (hasNomenTitle || symbolKeyCount >= tabKv.kvKeys.size * 0.5) {
+          for (const k of tabKv.kvKeys) keep([k], 'other', 'table', 'table: nomenclature key');
+          const rest = flowLines.filter((l) => !tabKv.kvKeys.has(l)).sort((a, b) => b.baseline - a.baseline || a.x0 - b.x0);
+          const kvGroups: Line[][] = [];
+          for (const l of rest) {
+            const isVal = tabKv.kvValueLines.has(l);
+            const startsVal = tabKv.kvValueStarts.has(l);
+            let target: Line[] | undefined;
+            if (isVal && !startsVal) {
+              for (let gi = kvGroups.length - 1; gi >= 0; gi--) {
+                const g = kvGroups[gi];
+                const first = g[0];
+                const last = g[g.length - 1];
+                if (!tabKv.kvValueLines.has(first)) continue;
+                const s = Math.max(last.size, l.size);
+                const gap = last.baseline - l.baseline;
+                if (gap <= 0 || gap > s * 1.75) continue;
+                if (Math.abs(last.size - l.size) > s * 0.12) continue;
+                if (Math.abs(l.x0 - first.x0) > s * 1.2) continue;
+                const interrupted = flowLines.some(
+                  (o) =>
+                    o.x0 < l.x0 - s * 0.5 &&
+                    o.x1 <= l.x1 + 2 &&
+                    o.baseline < last.baseline - 0.5 &&
+                    o.baseline > l.baseline - 0.5,
+                );
+                if (interrupted) continue;
+                target = g;
+                break;
+              }
+            }
+            if (target) target.push(l);
+            else kvGroups.push([l]);
+          }
+          const tabBlocks: Block[] = [];
+          for (const group of kvGroups) {
+            const text = group.map((l) => l.text).join(' ');
+            if (NUMERIC.test(text) || !LETTERS.test(text)) {
+              keep(group, 'other', 'table', 'table: numbers/symbols');
+              continue;
+            }
+            const b = makeBlock(group, 'cell', 'table', true);
+            b.align = 'left';
+            const rightEdge = Math.min(tab.box.x1 - 1, Math.max(b.box.x1, tabKv.kvValRight.get(group[0]) ?? tab.box.x1 - 2));
+            b.limit = { x0: b.box.x0, x1: rightEdge, y0: b.box.y0, y1: b.box.y1 };
+            tabBlocks.push(b);
+          }
+          for (const b of tabBlocks) {
+            const below = tabBlocks.filter((o) => o !== b && o.box.y1 <= b.box.y0 + 0.5 && hOverlap(o.box, b.limit) > 0);
+            const floor = Math.max(tab.box.y0 + 1, ...below.map((o) => o.box.y1 + 1));
+            b.limit = { ...b.limit, y0: Math.min(b.box.y0, floor) };
+            blocks.push(b);
+          }
+          continue;
+        }
+      }
+    }
+
     // rows marked by a number column ("Id" 1, 2, 3 …): below the header, a line on a row's baseline starts a
     // cell, a line between row baselines continues the cell above it (wrapped descriptions)
     const rowStarts = numberColumn(lines);
     const firstRow = rowStarts.length ? Math.max(...rowStarts) : undefined;
-    const header = (l: Line) => (firstRow !== undefined ? l.baseline > firstRow + 0.5 : numericRow === undefined || l.baseline > numericRow + 0.5);
+    // For text-only tables (no numeric row and no row-number column), only lines above an interior mid-rule
+    // (or the top row alone) are headers — never treat every body row as a multi-line header.
+    const midRuleY =
+      firstRow === undefined && numericRow === undefined
+        ? joinSegments(model.rules)
+            .filter(
+              (r) =>
+                r.h <= 1.5 &&
+                r.w >= (tab.box.x1 - tab.box.x0) * 0.5 &&
+                r.x >= tab.box.x0 - 4 &&
+                r.x + r.w <= tab.box.x1 + 4 &&
+                r.y < tab.box.y1 - 4 &&
+                r.y > tab.box.y0 + 4,
+            )
+            .map((r) => r.y)
+            .sort((a, b) => b - a)[0]
+        : undefined;
+    const header = (l: Line) =>
+      firstRow !== undefined
+        ? l.baseline > firstRow + 0.5
+        : numericRow !== undefined
+          ? l.baseline > numericRow + 0.5
+          : midRuleY !== undefined
+            ? l.baseline > midRuleY
+            : rows.length > 0 && Math.abs(l.baseline - rows[0]) < 1;
     const groups = clusterLines(lines, (a, b) => {
       if (firstRow !== undefined && !header(a) && !header(b)) {
         if (NUMERIC.test(a.text) || NUMERIC.test(b.text)) return false;
