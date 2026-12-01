@@ -4,7 +4,7 @@ import { inkStrokeLayer } from '../lib/ink';
 import { isTouchTabletOrMobile } from '../lib/perf';
 import { nextPdfTheme, resolvePdfTheme, useResolvedDark } from '../lib/theme';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
-import { invalidateTranslations, runFullText, stopFullText } from '../services/fulltext';
+import { invalidateTranslations, pauseFullText, resumeFullText, runFullText, stopFullText } from '../services/fulltext';
 import { ensurePdfBlobDownloaded } from '../services/sync';
 import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
@@ -217,6 +217,7 @@ function Toolbar({ active }: { active: boolean }) {
   const setSettings = useSettings((s) => s.set);
   const pagesDone = useReader((s) => Object.values(s.pageStates).filter((p) => p.status === 'done' || p.status === 'skipped').length);
   const running = useReader((s) => s.fullTextRunning);
+  const paused = useReader((s) => s.fullTextPaused);
   const [pageInput, setPageInput] = useState('');
   const [exporting, setExporting] = useState(false);
   const n = pdf?.numPages ?? 0;
@@ -316,18 +317,33 @@ function Toolbar({ active }: { active: boolean }) {
         <Icon name="fit" size={15} />
       </button>
       <div className="sep" />
-      <button
-        className={`btn sm${running ? '' : ' primary'}`}
-        title="翻译全文：保留原排版生成译文页面（从当前页开始），并排显示在原文旁边"
-        onClick={() => {
-          if (running) return stopFullText();
-          if (viewMode === 'original') setViewMode(window.innerWidth < 760 ? 'translated' : 'dual');
-          void runFullText();
-        }}
-      >
-        <Icon name={running ? 'stop' : 'translate'} size={14} />
-        <span className="hide-sm">{running ? `停止 ${pagesDone}/${n} 页` : '全文翻译'}</span>
-      </button>
+      {!running ? (
+        <button
+          className="btn sm primary"
+          title="翻译全文：保留原排版生成译文页面（从当前页开始），并排显示在原文旁边"
+          onClick={() => {
+            if (viewMode === 'original') setViewMode(window.innerWidth < 760 ? 'translated' : 'dual');
+            void runFullText();
+          }}
+        >
+          <Icon name="translate" size={14} />
+          <span className="hide-sm">全文翻译</span>
+        </button>
+      ) : (
+        <>
+          <button
+            className={`btn sm${paused ? ' primary' : ''}`}
+            title={paused ? '继续翻译剩余页面' : '暂停翻译（保留已译进度，完成当前进行中的段落后暂停）'}
+            onClick={() => (paused ? resumeFullText() : pauseFullText())}
+          >
+            <Icon name={paused ? 'play' : 'pause'} size={14} />
+            <span className="hide-sm">{paused ? `继续 ${pagesDone}/${n}` : `暂停 ${pagesDone}/${n}`}</span>
+          </button>
+          <button className="icon-btn" title="停止翻译任务" onClick={() => stopFullText()}>
+            <Icon name="stop" size={14} />
+          </button>
+        </>
+      )}
       <div className="view-switch" role="group" aria-label="显示方式">
         {(
           [

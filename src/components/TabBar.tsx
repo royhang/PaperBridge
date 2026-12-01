@@ -26,7 +26,7 @@ export function TabBar() {
   const closeAll = useTabs((s) => s.closeAll);
   const moveTab = useTabs((s) => s.moveTab);
   const pruneMissing = useTabs((s) => s.pruneMissing);
-  const runningDocId = useReader((s) => (s.fullTextRunning ? s.docId : null));
+  const runningDocId = useReader((s) => (s.fullTextRunning && !s.fullTextPaused ? s.docId : null));
   const theme = useSettings((s) => s.theme);
   const sysDark = useSystemDark();
   const isDark = useResolvedDark(theme);

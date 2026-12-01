@@ -43,6 +43,20 @@ interface Session {
 
 const sessions = new Map<string, Session>();
 let controller: AbortController | null = null;
+let paused = false;
+const pauseWaiters: Array<() => void> = [];
+
+function wakePaused() {
+  while (pauseWaiters.length) pauseWaiters.shift()?.();
+}
+
+export async function waitWhilePaused(alive: () => boolean): Promise<void> {
+  while (paused && alive()) {
+    await new Promise<void>((resolve) => {
+      pauseWaiters.push(resolve);
+    });
+  }
+}
 
 const MAX_BATCH_CHARS = 3500;
 
@@ -358,8 +372,11 @@ export async function runFullText(range?: { from: number; to: number }) {
   controller?.abort();
   const ctrl = new AbortController();
   controller = ctrl;
+  paused = false;
+  wakePaused();
   const epoch = captureEpoch();
   const alive = () => controller === ctrl && !ctrl.signal.aborted && epoch();
+  r.setFullTextPaused(false);
   r.setFullTextRunning(true);
   const { pdf } = r;
   const s = getSettings();
@@ -396,6 +413,7 @@ export async function runFullText(range?: { from: number; to: number }) {
   const produce = async () => {
     try {
       for (const pi of order) {
+        await waitWhilePaused(alive);
         if (!alive()) break;
         await hydratePageFromCache(pi);
         if (!alive()) break;
@@ -421,6 +439,8 @@ export async function runFullText(range?: { from: number; to: number }) {
 
   const worker = async () => {
     while (alive()) {
+      await waitWhilePaused(alive);
+      if (!alive()) return;
       const batch = queue.shift();
       if (!batch) {
         if (producerDone) return;
@@ -465,7 +485,11 @@ export async function runFullText(range?: { from: number; to: number }) {
     console.error('full-text translation failed', e);
     if (epoch()) alert(`全文翻译中断：${describeError(e)}`);
   } finally {
-    if (controller === ctrl) controller = null;
+    if (controller === ctrl) {
+      controller = null;
+      paused = false;
+      wakePaused();
+    }
     if (epoch()) {
       // reset pending/running states that never ran
       const st = useReader.getState();
@@ -482,8 +506,24 @@ export async function runFullText(range?: { from: number; to: number }) {
   }
 }
 
+export function pauseFullText() {
+  if (!controller || paused) return;
+  paused = true;
+  useReader.getState().setFullTextPaused(true);
+}
+
+export function resumeFullText() {
+  if (!paused) return;
+  paused = false;
+  useReader.getState().setFullTextPaused(false);
+  wakePaused();
+}
+
 export function stopFullText() {
+  paused = false;
   controller?.abort();
+  wakePaused();
+  useReader.getState().setFullTextPaused(false);
 }
 
 /** Retry a single paragraph (and re-render its page when complete). */

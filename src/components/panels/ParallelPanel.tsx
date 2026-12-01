@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { isTranslatable } from '../../pdf/paragraphs';
 import type { Paragraph } from '../../pdf/types';
 import { exportBilingual } from '../../services/export';
-import { hydratePageFromCache, retryParagraph, runFullText, stopFullText } from '../../services/fulltext';
+import { hydratePageFromCache, pauseFullText, resumeFullText, retryParagraph, runFullText, stopFullText } from '../../services/fulltext';
 import { useReader } from '../../store/reader';
 import { Icon } from '../Icon';
 import { LangBar } from './TranslatePanel';
@@ -13,6 +13,7 @@ export function ParallelPanel() {
   const title = useReader((s) => s.title);
   const currentPage = useReader((s) => s.currentPage);
   const running = useReader((s) => s.fullTextRunning);
+  const paused = useReader((s) => s.fullTextPaused);
   const paraStates = useReader((s) => s.paraStates);
   const [follow, setFollow] = useState(true);
   const [exporting, setExporting] = useState(false);
@@ -38,13 +39,26 @@ export function ParallelPanel() {
     <div className="panel-col">
       <LangBar />
       <div className="panel-head">
-        <button
-          className={`btn sm${running ? '' : ' primary'}`}
-          onClick={() => (running ? stopFullText() : void runFullText())}
-        >
-          <Icon name={running ? 'stop' : 'play'} size={14} />
-          {running ? '停止' : done && done < total ? '继续翻译' : '翻译全文'}
-        </button>
+        {!running ? (
+          <button className="btn sm primary" onClick={() => void runFullText()}>
+            <Icon name="play" size={14} />
+            {done && done < total ? '继续翻译' : '翻译全文'}
+          </button>
+        ) : (
+          <>
+            <button
+              className={`btn sm${paused ? ' primary' : ''}`}
+              onClick={() => (paused ? resumeFullText() : pauseFullText())}
+            >
+              <Icon name={paused ? 'play' : 'pause'} size={14} />
+              {paused ? '继续' : '暂停'}
+            </button>
+            <button className="btn sm" onClick={() => stopFullText()} title="停止翻译任务">
+              <Icon name="stop" size={14} />
+              停止
+            </button>
+          </>
+        )}
         <button className="btn sm" disabled={running} onClick={() => void runFullText({ from: currentPage, to: currentPage })}>
           仅本页
         </button>

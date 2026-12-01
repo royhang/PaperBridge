@@ -2,7 +2,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { openPdf, pdfjs, sharedWorker, type PDFDocumentProxy } from '../pdf/loader';
-import { hydratePageFromCache, pageParagraphs, runFullText } from '../services/fulltext';
+import { hydratePageFromCache, pageParagraphs, resumeFullText, runFullText } from '../services/fulltext';
 import type { Paragraph } from '../pdf/types';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
@@ -690,6 +690,7 @@ const TransPageView = memo(function TransPageView({
   const [transPage, setTransPage] = useState<PageProxy | null>(null);
   const st = useReader((s) => s.pageStates[index]);
   const running = useReader((s) => s.fullTextRunning);
+  const paused = useReader((s) => s.fullTextPaused);
   const transVersion = useReader((s) => s.transVersion);
   const hydrated = useRef(-1);
   const w = Math.floor(size.w * scale);
@@ -759,10 +760,33 @@ const TransPageView = memo(function TransPageView({
   }, [visible, bytes, transPage, showOriginal, scale, pdf, index]);
 
   let status: React.ReactNode = null;
-  if (!st) status = running ? '排队中…' : '尚未翻译 · 点击上方「全文翻译」';
-  else if (st.status === 'queued') status = `排队中 · 已译 ${st.done ?? 0}/${st.total ?? '?'} 段`;
-  else if (st.status === 'running') status = st.msg ?? `翻译中 · ${st.done ?? 0}/${st.total ?? '?'} 段`;
-  else if (st.status === 'error')
+  if (!st) {
+    status = running && paused ? (
+      <>
+        <span>翻译已暂停</span>
+        <button className="btn sm primary" onClick={() => resumeFullText()}>
+          继续翻译
+        </button>
+      </>
+    ) : running ? (
+      '排队中…'
+    ) : (
+      '尚未翻译 · 点击上方「全文翻译」'
+    );
+  } else if (st.status === 'queued' || st.status === 'running') {
+    status = running && paused ? (
+      <>
+        <span>{st.total ? `翻译已暂停 · 已译 ${st.done ?? 0}/${st.total} 段` : '翻译已暂停'}</span>
+        <button className="btn sm primary" onClick={() => resumeFullText()}>
+          继续翻译
+        </button>
+      </>
+    ) : st.status === 'queued' ? (
+      `排队中 · 已译 ${st.done ?? 0}/${st.total ?? '?'} 段`
+    ) : (
+      st.msg ?? `翻译中 · ${st.done ?? 0}/${st.total ?? '?'} 段`
+    );
+  } else if (st.status === 'error')
     status = (
       <>
         <span className="trans-error">{st.msg ?? '翻译失败'}</span>
@@ -818,7 +842,7 @@ const TransPageView = memo(function TransPageView({
       {(bytes || showOriginal) && !rendered && <div className="page-loading">{index + 1}</div>}
       {!bytes && !showOriginal && (
         <div className="trans-status">
-          {(st?.status === 'running' || st?.status === 'queued' || (!st && running)) && <span className="spinner" />}
+          {!paused && (st?.status === 'running' || st?.status === 'queued' || (!st && running)) && <span className="spinner" />}
           {status}
         </div>
       )}

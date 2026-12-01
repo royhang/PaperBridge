@@ -74,6 +74,7 @@ interface ReaderStore {
   /** Full-text translation state per paragraph id. */
   paraStates: Record<string, ParaState>;
   fullTextRunning: boolean;
+  fullTextPaused: boolean;
   /** Bumped whenever translation settings change, so views re-read the cache. */
   transVersion: number;
   resetTranslations: () => void;
@@ -117,6 +118,7 @@ interface ReaderStore {
   setParaState: (id: string, s: ParaState) => void;
   setParaStates: (m: Record<string, ParaState>) => void;
   setFullTextRunning: (b: boolean) => void;
+  setFullTextPaused: (b: boolean) => void;
   setPageState: (page: number, s: PageState) => void;
   setViewMode: (m: ViewMode) => void;
 }
@@ -139,6 +141,7 @@ export const useReader = create<ReaderStore>()((set) => ({
   scrollTarget: null,
   paraStates: {},
   fullTextRunning: false,
+  fullTextPaused: false,
   transVersion: 0,
   resetTranslations: () => set((s) => ({ paraStates: {}, pageStates: {}, transVersion: s.transVersion + 1 })),
   bumpTransVersion: () => set((s) => ({ transVersion: s.transVersion + 1 })),
@@ -192,6 +195,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         pageStates: keepTrans ? snapshot.pageStates : {},
         focusParagraph: null,
         fullTextRunning: false,
+        fullTextPaused: false,
         scrollTarget: page > 0 ? { pageIndex: page, nonce: ++scrollSeq } : null,
       };
     }),
@@ -206,6 +210,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       paraStates: {},
       pageStates: {},
       fullTextRunning: false,
+      fullTextPaused: false,
     }),
   setScale: (scale) => set({ scale: Math.min(4, Math.max(0.5, Math.round(scale * 100) / 100)) }),
   setCurrentPage: (currentPage) => set({ currentPage }),
@@ -224,7 +229,9 @@ export const useReader = create<ReaderStore>()((set) => ({
   scrollTo: (pageIndex, y) => set({ scrollTarget: { pageIndex, y, nonce: ++scrollSeq } }),
   setParaState: (id, st) => set((s) => ({ paraStates: { ...s.paraStates, [id]: st } })),
   setParaStates: (m) => set((s) => ({ paraStates: { ...s.paraStates, ...m } })),
-  setFullTextRunning: (fullTextRunning) => set({ fullTextRunning }),
+  setFullTextRunning: (fullTextRunning) =>
+    set(fullTextRunning ? { fullTextRunning } : { fullTextRunning, fullTextPaused: false }),
+  setFullTextPaused: (fullTextPaused) => set({ fullTextPaused }),
   setPageState: (page, st) => set((s) => ({ pageStates: { ...s.pageStates, [page]: st } })),
   setViewMode: (viewMode) =>
     set((s) => {
