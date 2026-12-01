@@ -406,7 +406,7 @@ function Toolbar({ active }: { active: boolean }) {
       >
         <Icon name={focusMode ? 'minimize' : 'maximize'} size={15} />
       </button>
-      <button className="icon-btn" title="导出译文 PDF（保留原排版）" disabled={!pdf} onClick={() => setExporting(true)}>
+      <button className="icon-btn" title="下载 / 导出 PDF（原文或译文）" disabled={!pdf} onClick={() => setExporting(true)}>
         <Icon name="download" size={16} />
       </button>
       {exporting && (

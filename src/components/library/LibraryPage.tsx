@@ -31,7 +31,7 @@ import {
   type TextHit,
 } from '../../library/service';
 import { openDocTab, openSettings } from '../../lib/nav';
-import { download } from '../../services/export';
+import { download, exportDocsPdfBatch } from '../../services/export';
 import { useLibrary, type LibraryView, type SortKey, type StatusFilter } from '../../store/library';
 import { TAG_COLOR_HEX, TAG_COLORS, useSettings } from '../../store/settings';
 import { useTabs } from '../../store/tabs';
@@ -101,6 +101,19 @@ export function LibraryPage() {
     toastTimer.current = setTimeout(() => setToast(''), 2400);
   };
   useEffect(() => () => clearTimeout(toastTimer.current), []);
+
+  const downloadDocsLocal = async (targets: DocRecord[]) => {
+    setBusy(targets.length > 1 ? `正在准备打包 ${targets.length} 篇 PDF…` : '正在准备下载 PDF…');
+    try {
+      const { count, skipped } = await exportDocsPdfBatch(targets, setBusy);
+      const note = skipped > 0 ? `（跳过 ${skipped} 篇无 PDF 条目）` : '';
+      showToast(count > 1 ? `已打包下载 ${count} 篇文献 PDF${note}` : `已开始下载 PDF${note}`);
+    } catch (e) {
+      showToast(`下载失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusy('');
+    }
+  };
   const hasProvider = useSettings((s) => s.providers.length > 0);
   const openDocIds = useMemo(() => new Set(openTabs.map((t) => t.docId)), [openTabs]);
   const docsWithNotes = useMemo(() => new Set(noteDocIds ?? []), [noteDocIds]);
@@ -497,7 +510,14 @@ export function LibraryPage() {
             </div>
           )}
           {lib.checked.length > 0 && (
-            <BulkBar docs={shown} collections={collections ?? []} isTrash={isTrash} onNotify={showToast} />
+            <BulkBar
+              docs={shown}
+              collections={collections ?? []}
+              isTrash={isTrash}
+              busy={!!busy}
+              onDownload={downloadDocsLocal}
+              onNotify={showToast}
+            />
           )}
 
           {/* Zotero multi-column header (in table mode) */}
@@ -575,11 +595,13 @@ export function LibraryPage() {
       {ctxMenu && (
         <DocContextMenu
           doc={ctxMenu.doc}
+          docs={activeDocs}
           x={ctxMenu.x}
           y={ctxMenu.y}
           collections={collections ?? []}
           currentCollectionId={lib.view.kind === 'collection' ? lib.view.id : undefined}
           onRename={() => setRenamingDocId(ctxMenu.doc.id)}
+          onDownload={downloadDocsLocal}
           onNotify={showToast}
           onClose={() => setCtxMenu(null)}
         />
@@ -911,28 +933,41 @@ function DocRow({
 
 function DocContextMenu({
   doc,
+  docs,
   x,
   y,
   collections,
   currentCollectionId,
   onRename,
+  onDownload,
   onNotify,
   onClose,
 }: {
   doc: DocRecord;
+  docs: DocRecord[];
   x: number;
   y: number;
   collections: Collection[];
   currentCollectionId?: string;
   onRename: () => void;
+  onDownload: (targets: DocRecord[]) => Promise<void>;
   onNotify: (msg: string) => void;
   onClose: () => void;
 }) {
   const select = useLibrary((s) => s.select);
   const checked = useLibrary((s) => s.checked);
   const isTrash = !!doc.deletedAt;
-  const targetIds = checked.includes(doc.id) && checked.length > 1 ? checked : [doc.id];
+  const targetIds = useMemo(
+    () => (checked.includes(doc.id) && checked.length > 1 ? checked : [doc.id]),
+    [checked, doc.id],
+  );
   const isMulti = targetIds.length > 1;
+  const targetDocs = useMemo(() => {
+    if (!isMulti) return [doc];
+    const idSet = new Set(targetIds);
+    return docs.filter((d) => idSet.has(d.id));
+  }, [isMulti, doc, targetIds, docs]);
+  const downloadableCount = targetDocs.filter((d) => d.hasPdf).length;
   const [copyOpen, setCopyOpen] = useState(false);
   const [colFilter, setColFilter] = useState('');
   const [creatingCol, setCreatingCol] = useState(false);
@@ -945,7 +980,7 @@ function DocContextMenu({
     return tree.filter(({ col }) => col.name.toLowerCase().includes(q));
   }, [tree, colFilter]);
 
-  const menuH = isTrash ? 160 : currentCollectionId ? 446 : 414;
+  const menuH = isTrash ? 160 : currentCollectionId ? 478 : 446;
   const left = Math.max(8, Math.min(x, window.innerWidth - 220));
   const top = Math.max(8, Math.min(y, window.innerHeight - menuH));
   const flipLeft = left + 208 + 236 > window.innerWidth;
@@ -1049,6 +1084,17 @@ function DocContextMenu({
             在后台标签页打开
           </button>
         </>
+      )}
+      {downloadableCount > 0 && (
+        <button
+          className="ctx-item"
+          onClick={() => {
+            onClose();
+            void onDownload(targetDocs);
+          }}
+        >
+          {isMulti ? `下载选中 PDF (${downloadableCount})` : '下载 PDF 到本地'}
+        </button>
       )}
       <div className="ctx-sep" />
       <div
@@ -1835,11 +1881,15 @@ function BulkBar({
   docs,
   collections,
   isTrash,
+  busy,
+  onDownload,
   onNotify,
 }: {
   docs: DocRecord[];
   collections: Collection[];
   isTrash: boolean;
+  busy: boolean;
+  onDownload: (targets: DocRecord[]) => Promise<void>;
   onNotify: (msg: string) => void;
 }) {
   const checked = useLibrary((s) => s.checked);
@@ -1903,6 +1953,14 @@ function BulkBar({
         title="在顶部标签栏批量打开选中 PDF"
       >
         标签页打开
+      </button>
+      <button
+        className="btn sm"
+        disabled={busy || !items.some((d) => d.hasPdf)}
+        onClick={() => void onDownload(items)}
+        title="下载选中的 PDF 文献到本地（多篇自动打包为 ZIP）"
+      >
+        <Icon name="download" size={13} /> 下载 PDF
       </button>
       <select
         className="select sm"

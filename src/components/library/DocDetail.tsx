@@ -20,7 +20,7 @@ import {
 } from '../../library/service';
 import type { ItemType, PaperMeta } from '../../library/types';
 import { openDocTab } from '../../lib/nav';
-import { download } from '../../services/export';
+import { download, exportDocPdf } from '../../services/export';
 import { LAYER_PANEL, useEscape } from '../../lib/useEscape';
 import { TAG_COLOR_HEX, useSettings } from '../../store/settings';
 import { useTabs } from '../../store/tabs';
@@ -165,13 +165,28 @@ export function DocDetail({ doc, onClose }: { doc: DocRecord; onClose: () => voi
         <div className="spacer" />
         {!doc.deletedAt &&
           (doc.hasPdf ? (
-            <button
-              className="btn sm primary"
-              onClick={(e) => openDocTab(doc.id, { title: doc.title, background: e.ctrlKey || e.metaKey })}
-              title="在标签页打开阅读（Ctrl+点击在后台打开）"
-            >
-              <Icon name="book" size={13} /> {isOpenInTab ? '切换标签' : '阅读'}
-            </button>
+            <>
+              <button
+                className="btn sm"
+                disabled={!!busy}
+                onClick={() =>
+                  void run('下载 PDF', async () => {
+                    await exportDocPdf(doc, (m) => setBusy(m));
+                    return '已开始下载 PDF';
+                  })
+                }
+                title="下载原文 PDF 到本地"
+              >
+                <Icon name="download" size={13} /> 下载
+              </button>
+              <button
+                className="btn sm primary"
+                onClick={(e) => openDocTab(doc.id, { title: doc.title, background: e.ctrlKey || e.metaKey })}
+                title="在标签页打开阅读（Ctrl+点击在后台打开）"
+              >
+                <Icon name="book" size={13} /> {isOpenInTab ? '切换标签' : '阅读'}
+              </button>
+            </>
           ) : (
             <button
               className="btn sm primary"
@@ -452,11 +467,13 @@ export function DocDetail({ doc, onClose }: { doc: DocRecord; onClose: () => voi
                 {doc.hasPdf && (
                   <button
                     className="btn sm"
-                    onClick={async () => {
-                      const b = await db.blobs.get(doc.id);
-                      if (!b) return;
-                      download(doc.fileName || `${doc.title}.pdf`, b.blob, 'application/pdf');
-                    }}
+                    disabled={!!busy}
+                    onClick={() =>
+                      void run('下载 PDF', async () => {
+                        await exportDocPdf(doc, (m) => setBusy(m));
+                        return '已开始下载 PDF';
+                      })
+                    }
                   >
                     <Icon name="download" size={12} /> 下载 PDF
                   </button>
