@@ -1,7 +1,7 @@
 import { db, deleteDocument, sha256Hex, uid, type Collection, type DocRecord, type ReadStatus } from '../db/db';
 import { useReader } from '../store/reader';
 import { useTabs } from '../store/tabs';
-import { openPdf, readTitle, type PDFDocumentProxy } from '../pdf/loader';
+import type { PDFDocumentProxy, PDFLoadingTask } from '../pdf/loader';
 import { useSettings } from '../store/settings';
 import { parseBibTeX } from './bibtex';
 import { parseCnkiFileName, parseReferences } from './cnki';
@@ -186,6 +186,7 @@ export interface ImportResult {
 /** Store PDF bytes on a doc (new or existing metadata-only entry) and index its text. */
 async function attachBytes(doc: DocRecord, buf: ArrayBuffer, fileName: string): Promise<DocRecord> {
   const hash = await sha256Hex(buf);
+  const { openPdf, readTitle } = await import('../pdf/loader');
   const task = openPdf(buf.slice(0));
   try {
     const pdf = await task.promise;
@@ -801,10 +802,11 @@ export function indexDocText(docId: string, openDoc?: PDFDocumentProxy): Promise
     const cur = await db.doctext.get(docId);
     if (cur?.version === DOCTEXT_VERSION) return;
     let pdf = openDoc;
-    let task: ReturnType<typeof openPdf> | null = null;
+    let task: PDFLoadingTask | null = null;
     if (!pdf) {
       const blob = await db.blobs.get(docId);
       if (!blob) return;
+      const { openPdf } = await import('../pdf/loader');
       task = openPdf(await blob.blob.arrayBuffer());
       pdf = await task.promise;
     }

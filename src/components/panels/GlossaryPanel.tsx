@@ -9,8 +9,6 @@ import { Icon } from '../Icon';
 
 export function GlossaryPanel() {
   const docId = useReader((s) => s.docId);
-  const handoff = useReader((s) => (s.handoff?.target === 'glossary' ? s.handoff : null));
-  const consumeHandoff = useReader((s) => s.consumeHandoff);
   const entries = useLiveQuery(
     () => db.glossary.where('scope').anyOf(docId ? ['global', docId] : ['global']).sortBy('source'),
     [docId],
@@ -25,12 +23,23 @@ export function GlossaryPanel() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!handoff) return;
-    setSource(handoff.text.slice(0, 120));
-    setTarget('');
-    consumeHandoff();
-    setTimeout(() => targetRef.current?.focus(), 0);
-  }, [handoff, consumeHandoff]);
+    let alive = true;
+    const apply = () => {
+      if (!alive) return;
+      const h = useReader.getState().handoff;
+      if (h?.target !== 'glossary') return;
+      setSource(h.text.slice(0, 120));
+      setTarget('');
+      useReader.getState().consumeHandoff();
+      setTimeout(() => targetRef.current?.focus(), 0);
+    };
+    const unsub = useReader.subscribe(apply);
+    queueMicrotask(apply);
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, []);
 
   const add = async () => {
     if (!source.trim() || !target.trim()) return;

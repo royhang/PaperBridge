@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { db } from '../db/db';
+import { db, type DocRecord } from '../db/db';
 import { authorsShort } from '../library/format';
 import { desktop } from '../lib/desktop';
 import { openSettings } from '../lib/nav';
@@ -15,8 +15,18 @@ import { useTabs } from '../store/tabs';
 import { Icon } from './Icon';
 
 export function TabBar() {
-  const docs = useLiveQuery(() => db.docs.toArray(), []);
   const tabs = useTabs((s) => s.tabs);
+  const lastDocId = useTabs((s) => s.lastDocId);
+  const watchedIdsKey = useMemo(() => {
+    const ids = new Set(tabs.map((t) => t.docId));
+    if (lastDocId) ids.add(lastDocId);
+    return [...ids].sort().join('\0');
+  }, [tabs, lastDocId]);
+  const watched = useLiveQuery(async () => {
+    if (!watchedIdsKey) return { key: '', docs: [] as (DocRecord | undefined)[] };
+    const docs = await db.docs.bulkGet(watchedIdsKey.split('\0'));
+    return { key: watchedIdsKey, docs };
+  }, [watchedIdsKey]);
   const active = useTabs((s) => s.active);
   const activateLibrary = useTabs((s) => s.activateLibrary);
   const activateNotes = useTabs((s) => s.activateNotes);
@@ -54,13 +64,23 @@ export function TabBar() {
     void checkForUpdates().then((info) => info?.hasUpdate && setUpdateInfo(info)).catch(() => {});
   }, []);
 
-  const docMap = useMemo(() => new Map((docs ?? []).map((d) => [d.id, d])), [docs]);
+  const docMap = useMemo(() => {
+    const m = new Map<string, DocRecord>();
+    for (const d of watched?.docs ?? []) {
+      if (d) m.set(d.id, d);
+    }
+    return m;
+  }, [watched]);
 
   // Automatically close tabs whose document was deleted or moved to trash (locally or via cloud sync)
   useEffect(() => {
-    if (!docs) return;
-    pruneMissing(new Set(docs.filter((d) => !d.deletedAt).map((d) => d.id)));
-  }, [docs, pruneMissing]);
+    if (!watched || watched.key !== watchedIdsKey || !watchedIdsKey) return;
+    const activeIds = new Set<string>();
+    for (const d of watched.docs) {
+      if (d && !d.deletedAt) activeIds.add(d.id);
+    }
+    pruneMissing(activeIds);
+  }, [watched, watchedIdsKey, pruneMissing]);
 
   // Keep active tab scrolled into view
   const activeDocId = active.kind === 'doc' ? active.docId : null;

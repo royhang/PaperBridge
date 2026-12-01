@@ -26,8 +26,6 @@ export function ChatPanel() {
   const docId = useReader((s) => s.docId);
   const pdf = useReader((s) => s.pdf);
   const title = useReader((s) => s.title);
-  const handoff = useReader((s) => (s.handoff?.target === 'chat' ? s.handoff : null));
-  const consumeHandoff = useReader((s) => s.consumeHandoff);
   const chats = useLiveQuery(
     () => (docId ? db.chats.where('docId').equals(docId).reverse().sortBy('updatedAt') : []),
     [docId],
@@ -48,11 +46,22 @@ export function ChatPanel() {
   const messages = chat?.messages ?? [];
 
   useEffect(() => {
-    if (!handoff) return;
-    setInput((v) => `> ${handoff.text.replace(/\n/g, '\n> ')}\n\n${v}`);
-    consumeHandoff();
-    setTimeout(() => inputRef.current?.focus(), 0);
-  }, [handoff, consumeHandoff]);
+    let alive = true;
+    const apply = () => {
+      if (!alive) return;
+      const h = useReader.getState().handoff;
+      if (h?.target !== 'chat') return;
+      setInput((v) => `> ${h.text.replace(/\n/g, '\n> ')}\n\n${v}`);
+      useReader.getState().consumeHandoff();
+      setTimeout(() => inputRef.current?.focus(), 0);
+    };
+    const unsub = useReader.subscribe(apply);
+    queueMicrotask(apply);
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });

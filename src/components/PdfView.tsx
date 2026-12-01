@@ -1,4 +1,5 @@
 import { useLiveQuery } from 'dexie-react-hooks';
+import 'pdfjs-dist/web/pdf_viewer.css';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { openPdf, pdfjs, sharedWorker, type PDFDocumentProxy } from '../pdf/loader';
@@ -454,7 +455,10 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
   useEffect(() => {
     const el = holderRef.current;
     if (!el) return;
-    return observePage(el, setVisible);
+    return observePage(el, (v) => {
+      setVisible(v);
+      if (!v) setRendered(false);
+    });
   }, [observePage]);
 
   useEffect(() => {
@@ -463,7 +467,6 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
       if (old) old.width = old.height = 0; // release the backing store right away
       canvasHolder.current?.replaceChildren();
       textRef.current?.replaceChildren();
-      setRendered(false);
       // let pdf.js drop operator lists / page-local objects for evicted pages
       pdf.getPage(index + 1).then((pg) => pg.cleanup()).catch(() => {});
       return;
@@ -686,7 +689,7 @@ const TransPageView = memo(function TransPageView({
   const canvasHolder = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
-  const [rendered, setRendered] = useState(false);
+  const [renderedSource, setRenderedSource] = useState<Uint8Array | 'original' | null>(null);
   const [transPage, setTransPage] = useState<PageProxy | null>(null);
   const st = useReader((s) => s.pageStates[index]);
   const running = useReader((s) => s.fullTextRunning);
@@ -697,11 +700,19 @@ const TransPageView = memo(function TransPageView({
   const h = Math.floor(size.h * scale);
   const showOriginal = st?.status === 'skipped';
   const bytes = st?.status === 'done' ? st.bytes : undefined;
+  const activeTransPage = visible && bytes ? transPage : null;
+  const rendered = visible && ((showOriginal && renderedSource === 'original') || (!!bytes && renderedSource === bytes));
 
   useEffect(() => {
     const el = holderRef.current;
     if (!el) return;
-    return observePage(el, setVisible);
+    return observePage(el, (v) => {
+      setVisible(v);
+      if (!v) {
+        setTransPage(null);
+        setRenderedSource(null);
+      }
+    });
   }, [observePage]);
 
   // show cached translations without any API call
@@ -713,10 +724,7 @@ const TransPageView = memo(function TransPageView({
 
   // Effect A: open translated page PDF only when visible/bytes change (NOT on scale change)
   useEffect(() => {
-    if (!visible || !bytes) {
-      setTransPage(null);
-      return;
-    }
+    if (!visible || !bytes) return;
     let off = false;
     const task = openPdf(bytes.slice(), sharedWorker());
     (async () => {
@@ -738,7 +746,6 @@ const TransPageView = memo(function TransPageView({
       if (old) old.width = old.height = 0;
       holder?.replaceChildren();
       textRef.current?.replaceChildren();
-      setRendered(false);
       return;
     }
     let cancel: (() => void) | null = null;
@@ -746,18 +753,18 @@ const TransPageView = memo(function TransPageView({
     if (showOriginal) {
       void pdf.getPage(index + 1).then(
         (page) => {
-          if (!off) cancel = drawPage(page, scale, holder, textRef.current, () => !off && setRendered(true));
+          if (!off) cancel = drawPage(page, scale, holder, textRef.current, () => !off && setRenderedSource('original'));
         },
         (e) => !off && console.error('translated fallback page', index, e),
       );
-    } else if (transPage) {
-      cancel = drawPage(transPage, scale, holder, textRef.current, () => !off && setRendered(true));
+    } else if (activeTransPage && bytes) {
+      cancel = drawPage(activeTransPage, scale, holder, textRef.current, () => !off && setRenderedSource(bytes));
     }
     return () => {
       off = true;
       cancel?.();
     };
-  }, [visible, bytes, transPage, showOriginal, scale, pdf, index]);
+  }, [visible, bytes, activeTransPage, showOriginal, scale, pdf, index]);
 
   let status: React.ReactNode = null;
   if (!st) {

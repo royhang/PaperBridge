@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { db, uid, type HighlightColor } from '../db/db';
 import { inkStrokeLayer } from '../lib/ink';
 import { isTouchTabletOrMobile } from '../lib/perf';
@@ -10,9 +10,10 @@ import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { getReaderSnapshot, getWarmPdf, saveReaderSnapshot, setWarmPdf, useTabs } from '../store/tabs';
 import { Icon } from './Icon';
-import { PdfExportDialog } from './PdfExportDialog';
 import { PdfView } from './PdfView';
 import { SidePanel } from './SidePanel';
+
+const PdfExportDialog = lazy(() => import('./PdfExportDialog').then((m) => ({ default: m.PdfExportDialog })));
 
 export function Reader({ docId, active = true }: { docId: string; active?: boolean }) {
   const [error, setError] = useState('');
@@ -21,8 +22,10 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
   const title = useReader((s) => (s.docId === docId ? s.title : ''));
   const pendingPage = useTabs((s) => (s.pendingPage?.docId === docId ? s.pendingPage : null));
 
-  // warm the CJK font cache while the user reads, so 全文翻译 can lay out pages right away
+  // Warm the CJK font cache only after the foreground PDF is loaded,
+  // so the ~15 MB font download never competes with on-demand cloud PDF fetching.
   useEffect(() => {
+    if (!pdf) return;
     const run = () => void import('../pdfout/fonts').then((m) => m.prefetchCjkFont());
     if (typeof requestIdleCallback === 'function') {
       const id = requestIdleCallback(run, { timeout: 8000 });
@@ -30,7 +33,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
     }
     const t = setTimeout(run, 3000);
     return () => clearTimeout(t);
-  }, []);
+  }, [pdf]);
 
   useEffect(() => {
     let cancelled = false;
@@ -406,7 +409,11 @@ function Toolbar({ active }: { active: boolean }) {
       <button className="icon-btn" title="导出译文 PDF（保留原排版）" disabled={!pdf} onClick={() => setExporting(true)}>
         <Icon name="download" size={16} />
       </button>
-      {exporting && <PdfExportDialog onClose={() => setExporting(false)} />}
+      {exporting && (
+        <Suspense fallback={null}>
+          <PdfExportDialog onClose={() => setExporting(false)} />
+        </Suspense>
+      )}
       <button className={`icon-btn${sideOpen ? ' active' : ''}`} title="右侧工具栏" onClick={toggleSide}>
         <Icon name="sidebar" size={16} />
       </button>

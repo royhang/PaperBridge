@@ -1,8 +1,5 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { LibraryPage } from './components/library/LibraryPage';
-import { NotesOverview } from './components/library/NotesOverview';
-import { Reader } from './components/Reader';
-import { SettingsDialog } from './components/SettingsDialog';
 import { TabBar } from './components/TabBar';
 import { db } from './db/db';
 import { desktop } from './lib/desktop';
@@ -13,6 +10,10 @@ import { initAutoSync } from './services/sync';
 import { useSettings } from './store/settings';
 import { useReader } from './store/reader';
 import { useTabs } from './store/tabs';
+
+const NotesOverview = lazy(() => import('./components/library/NotesOverview').then((m) => ({ default: m.NotesOverview })));
+const Reader = lazy(() => import('./components/Reader').then((m) => ({ default: m.Reader })));
+const SettingsDialog = lazy(() => import('./components/SettingsDialog').then((m) => ({ default: m.SettingsDialog })));
 
 function applyHash(hash: string) {
   const docMatch = hash.match(/^#\/doc\/([^/?]+)(?:\?(.*))?/);
@@ -224,17 +225,25 @@ export default function App() {
         </div>
         {active.kind === 'notes' && (
           <div className="stage-pane">
-            <NotesOverview />
+            <Suspense fallback={<div className="center-msg"><span className="spinner" /> 加载笔记…</div>}>
+              <NotesOverview />
+            </Suspense>
           </div>
         )}
         {/* Keep active/recent Reader mounted while peeking at Library/Notes so translation keeps running */}
         {mountedDocId && (
           <div className="stage-pane" style={{ display: active.kind === 'doc' ? 'flex' : 'none' }}>
-            <Reader key={mountedDocId} docId={mountedDocId} active={active.kind === 'doc'} />
+            <Suspense fallback={<div className="center-msg"><span className="spinner" /> 加载阅读器…</div>}>
+              <Reader key={mountedDocId} docId={mountedDocId} active={active.kind === 'doc'} />
+            </Suspense>
           </div>
         )}
       </div>
-      {settingsOpen && <SettingsDialog initial={settingsOpen} onClose={() => setSettingsOpen(null)} />}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDialog initial={settingsOpen} onClose={() => setSettingsOpen(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }

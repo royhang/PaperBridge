@@ -1,7 +1,6 @@
 import { db } from '../db/db';
 import { desktop } from '../lib/desktop';
 import type { PDFDocumentProxy } from '../pdf/loader';
-import { cachedPageTranslations, pageParagraphs } from './fulltext';
 
 export function download(filename: string, data: string | Blob, type = 'text/markdown;charset=utf-8') {
   const safeName = filename.replace(/[\\/:*?"<>|]+/g, '_');
@@ -26,6 +25,7 @@ export type BilingualMode = 'bilingual' | 'translation';
 /** Markdown export of the full-text translation (uses cached translations only). */
 /** Markdown export from the reader's current document (cached translations only). */
 export async function exportBilingual(pdf: PDFDocumentProxy, _docId: string, title: string, mode: BilingualMode) {
+  const { cachedPageTranslations, pageParagraphs } = await import('./fulltext');
   const lines: string[] = [`# ${title}`, ''];
   let missing = 0;
   for (let i = 0; i < pdf.numPages; i++) {

@@ -4,7 +4,6 @@ import { desktop, type LanShareStatus } from '../lib/desktop';
 import { usePwaInstall } from '../lib/pwa';
 import { hasWebCryptoSubtle } from '../lib/sha256';
 import { db, uid } from '../db/db';
-import { exportLibrary, importLibrary } from '../library/backup';
 import type { SettingsSection } from '../lib/nav';
 import { PROVIDER_PRESETS, createProvider, testProvider } from '../providers';
 import { makeContext } from '../providers/http';
@@ -1835,6 +1834,7 @@ function DataSection() {
             onClick={async () => {
               setBusy(true);
               try {
+                const { exportLibrary } = await import('../library/backup');
                 const blob = await exportLibrary(setMsg);
                 download(`paperbridge-backup-${new Date().toLocaleDateString('sv-SE')}.zip`, blob, 'application/zip');
                 setMsg(`已导出备份（${(blob.size / 1048576).toFixed(1)} MB）`);
@@ -1860,6 +1860,7 @@ function DataSection() {
                 if (!f) return;
                 setBusy(true);
                 try {
+                  const { importLibrary } = await import('../library/backup');
                   const r = await importLibrary(f, setMsg);
                   setMsg(`恢复完成：新增 ${r.docs} 篇文献（${r.skippedDocs} 篇已存在被跳过），${r.notes} 条笔记，${r.translations} 条翻译缓存。`);
                 } catch (err) {

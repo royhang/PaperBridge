@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ async function start(env = {}) {
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
     base,
+    dir,
     close: async () => {
       await new Promise((r) => server.close(r));
       rmSync(dir, { recursive: true, force: true });
@@ -298,6 +299,61 @@ test('ALLOW_REGISTER=0 blocks new signups while keeping health check accurate', 
       body: JSON.stringify({ username: 'stranger', password: 'password123' }),
     });
     assert.equal(reg.status, 403);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('in-memory state & auth cache stays consistent across writes and external disk updates', async () => {
+  const srv = await start();
+  try {
+    const reg = await (
+      await fetch(`${srv.base}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'cacheuser', password: 'password123' }),
+      })
+    ).json();
+    assert.ok(reg.token);
+
+    // Populate state via merge (cached in memory)
+    const m1 = await (
+      await fetch(`${srv.base}/api/sync/merge`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ docs: { d1: { id: 'd1', title: 'Initial', updatedAt: 100 } } }),
+      })
+    ).json();
+    assert.equal(m1.revision, 1);
+
+    // Read via /api/auth/me (served from memory cache)
+    const me1 = await (await fetch(`${srv.base}/api/auth/me`, { headers: { Authorization: `Bearer ${reg.token}` } })).json();
+    assert.equal(me1.stats.docs, 1);
+
+    // Simulate an external atomic rewrite of the user's state file on disk
+    const stateFile = join(srv.dir, 'users', 'cacheuser.json');
+    const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+    st.docs.d2 = { id: 'd2', title: 'External', updatedAt: 200 };
+    st.revision = 2;
+    const tmp = `${stateFile}.ext.tmp`;
+    writeFileSync(tmp, JSON.stringify(st));
+    renameSync(tmp, stateFile);
+
+    // Server must detect inode/size change and reflect external write immediately
+    const me2 = await (await fetch(`${srv.base}/api/auth/me`, { headers: { Authorization: `Bearer ${reg.token}` } })).json();
+    assert.equal(me2.revision, 2);
+    assert.equal(me2.stats.docs, 2);
+
+    // Logout removes token from in-memory tokenIndex immediately
+    const out = await fetch(`${srv.base}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${reg.token}` },
+    });
+    assert.equal(out.status, 200);
+    const afterLogout = await fetch(`${srv.base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${reg.token}` },
+    });
+    assert.equal(afterLogout.status, 401);
   } finally {
     await srv.close();
   }

@@ -81,7 +81,7 @@ const sorters: Record<SortKey, (a: DocRecord, b: DocRecord) => number> = {
 export function LibraryPage() {
   const docs = useLiveQuery(() => db.docs.toArray(), []);
   const collections = useLiveQuery(() => db.collections.orderBy('order').toArray(), []);
-  const notes = useLiveQuery(() => db.notes.toArray(), []);
+  const noteDocIds = useLiveQuery(() => db.notes.orderBy('docId').uniqueKeys() as Promise<string[]>, []);
   const lib = useLibrary();
   const openTabs = useTabs((s) => s.tabs);
   const [importOpen, setImportOpen] = useState(false);
@@ -103,7 +103,7 @@ export function LibraryPage() {
   useEffect(() => () => clearTimeout(toastTimer.current), []);
   const hasProvider = useSettings((s) => s.providers.length > 0);
   const openDocIds = useMemo(() => new Set(openTabs.map((t) => t.docId)), [openTabs]);
-  const docsWithNotes = useMemo(() => new Set((notes ?? []).map((n) => n.docId)), [notes]);
+  const docsWithNotes = useMemo(() => new Set(noteDocIds ?? []), [noteDocIds]);
 
   const activeDocs = useMemo(() => (docs ?? []).filter((d) => !d.deletedAt), [docs]);
   const trashedDocs = useMemo(() => (docs ?? []).filter((d) => !!d.deletedAt), [docs]);

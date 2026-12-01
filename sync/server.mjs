@@ -87,12 +87,14 @@ function emptyState() {
 
 function ensureRevs(st) {
   if (st.revs && typeof st.revsInitRev === 'number') {
-    st.revs = {
-      ...emptyRevs(),
-      ...st.revs,
-      deleted: { ...emptyRevs().deleted, ...(st.revs.deleted ?? {}) },
+    return {
+      ...st,
+      revs: {
+        ...emptyRevs(),
+        ...st.revs,
+        deleted: { ...emptyRevs().deleted, ...(st.revs.deleted ?? {}) },
+      },
     };
-    return st;
   }
   const initRev = Number(st.revision ?? 0);
   const revs = emptyRevs();
@@ -103,9 +105,7 @@ function ensureRevs(st) {
     for (const id of Object.keys(st.deleted?.[t] ?? {})) revs.deleted[t][id] = initRev;
   }
   revs.settings = st.settings ? initRev : 0;
-  st.revs = revs;
-  st.revsInitRev = initRev;
-  return st;
+  return { ...st, revs, revsInitRev: initRev };
 }
 
 function sameJson(a, b) {
@@ -471,11 +471,81 @@ export function createSyncServer(opts = {}) {
     return next;
   };
 
-  const loadUsers = () => readJsonOr(usersFile, {});
-  const saveUsers = (u) => atomicWriteJson(usersFile, u);
+  // Write-through in-memory caches validated by file inode + mtime + size so repeated
+  // auth, blob ownership checks, and sync requests avoid synchronous disk reads & JSON.parse,
+  // while still staying 100% consistent if files are edited externally.
+  const MAX_CACHED_STATES = 64;
+  const fileSig = (file) => {
+    try {
+      const s = statSync(file);
+      return `${s.ino}:${s.mtimeMs}:${s.size}`;
+    } catch {
+      return null;
+    }
+  };
+  const buildTokenIndex = (users) => {
+    const idx = new Map();
+    for (const user of Object.values(users)) {
+      for (const t of user?.tokens ?? []) {
+        if (t?.tokenHash) idx.set(t.tokenHash, user.username);
+      }
+    }
+    return idx;
+  };
+  let usersCache = null; // { sig: string | null, data: Record<string, any>, tokenIndex: Map<string, string> }
+  const stateCache = new Map(); // username -> { sig: string, state: any }
+
+  const loadUsers = () => {
+    const sig = fileSig(usersFile);
+    if (!sig) {
+      usersCache = { sig: null, data: {}, tokenIndex: new Map() };
+      return usersCache.data;
+    }
+    if (usersCache && usersCache.sig === sig) return usersCache.data;
+    const data = readJsonOr(usersFile, {});
+    usersCache = { sig, data, tokenIndex: buildTokenIndex(data) };
+    return data;
+  };
+  const saveUsers = (u) => {
+    atomicWriteJson(usersFile, u);
+    usersCache = { sig: fileSig(usersFile), data: u, tokenIndex: buildTokenIndex(u) };
+  };
   const userStateFile = (u) => join(usersDir, `${u}.json`);
-  const loadState = (u) => readJsonOr(userStateFile(u), emptyState());
-  const saveState = (u, st) => atomicWriteJson(userStateFile(u), st);
+  const loadState = (u) => {
+    const file = userStateFile(u);
+    const sig = fileSig(file);
+    if (!sig) {
+      stateCache.delete(u);
+      return emptyState();
+    }
+    const cached = stateCache.get(u);
+    if (cached && cached.sig === sig) {
+      // Refresh LRU order
+      stateCache.delete(u);
+      stateCache.set(u, cached);
+      return cached.state;
+    }
+    const state = readJsonOr(file, emptyState());
+    stateCache.set(u, { sig, state });
+    if (stateCache.size > MAX_CACHED_STATES) {
+      const oldest = stateCache.keys().next().value;
+      if (oldest !== undefined) stateCache.delete(oldest);
+    }
+    return state;
+  };
+  const saveState = (u, st) => {
+    const file = userStateFile(u);
+    atomicWriteJson(file, st);
+    const sig = fileSig(file);
+    if (sig) {
+      stateCache.delete(u);
+      stateCache.set(u, { sig, state: st });
+      if (stateCache.size > MAX_CACHED_STATES) {
+        const oldest = stateCache.keys().next().value;
+        if (oldest !== undefined) stateCache.delete(oldest);
+      }
+    }
+  };
   const blobPath = (hash) => join(blobsDir, hash);
 
   function authenticate(req) {
@@ -483,12 +553,9 @@ export function createSyncServer(opts = {}) {
     const m = /^Bearer\s+([a-f0-9]{64})$/i.exec(auth.trim());
     if (!m) return null;
     const tokenHash = sha256(m[1]);
-    const users = loadUsers();
-    for (const user of Object.values(users)) {
-      const hit = user.tokens?.find((t) => t.tokenHash === tokenHash);
-      if (hit) return { username: user.username, tokenHash };
-    }
-    return null;
+    loadUsers();
+    const username = usersCache?.tokenIndex.get(tokenHash);
+    return username ? { username, tokenHash } : null;
   }
 
   function issueToken(users, user, device) {
@@ -621,7 +688,12 @@ export function createSyncServer(opts = {}) {
         const incomingTitleNorm = title.length > 8 ? normTitle(title) : '';
 
         const saved = await withUserLock(session.username, () => {
-          const st = ensureRevs(loadState(session.username));
+          const cur = ensureRevs(loadState(session.username));
+          const st = {
+            ...cur,
+            docs: { ...(cur.docs ?? {}) },
+            revs: { ...cur.revs, docs: { ...(cur.revs.docs ?? {}) } },
+          };
           const now = Date.now();
           // Find existing active duplicate
           const existing = Object.values(st.docs ?? {}).find((d) => {

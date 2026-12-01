@@ -403,12 +403,16 @@ export async function translateBatch(texts: string[], opts: TranslateOpts): Prom
       ));
   }
   if (translated.some((t) => !t?.trim())) throw new EmptyTranslationError();
-  await Promise.all(
-    todo.map((idx, j) => {
-      results[idx] = translated[j];
-      return writeCache(keys[idx], texts[idx], results[idx], opts.docId);
-    }),
-  );
+  const now = Date.now();
+  const records = [];
+  for (let j = 0; j < todo.length; j++) {
+    const idx = todo[j];
+    results[idx] = translated[j];
+    if (results[idx].trim()) {
+      records.push({ key: keys[idx], source: texts[idx], result: results[idx], docId: opts.docId, createdAt: now });
+    }
+  }
+  if (records.length) await db.translations.bulkPut(records);
   return results;
 }
 

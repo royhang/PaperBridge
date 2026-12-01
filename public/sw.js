@@ -1,5 +1,6 @@
 // PaperBridge minimal PWA Service Worker (enables iPadOS/Android WebAPK installation
 // and fast repeat loads for hashed static assets, while keeping HTML & API always fresh).
+// Stamped with the release version at build time by vite.config.ts.
 const CACHE_NAME = 'paperbridge-assets-v2';
 
 self.addEventListener('install', () => {
@@ -10,7 +11,14 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          // Only prune older app asset caches — preserve independent caches like paperbridge-fonts-v1 (~15 MB CJK font).
+          keys
+            .filter((k) => k.startsWith('paperbridge-assets-') && k !== CACHE_NAME)
+            .map((k) => caches.delete(k)),
+        ),
+      )
       .then(() => self.clients.claim()),
   );
 });
@@ -30,8 +38,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Content-hashed build assets (/assets/*) and fonts can be served cache-first
-  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/fonts/')) {
+  // Content-hashed build assets (/assets/*) can be served cache-first.
+  // Note: /fonts/* is cached exclusively by src/pdfout/fonts.ts (paperbridge-fonts-v1) to avoid storing 15 MB twice.
+  if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const hit = await cache.match(req);
