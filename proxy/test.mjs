@@ -505,3 +505,22 @@ test('Worker open GET applies redirects and rejects private IP literals', async 
   }
   assert.equal(upstream.mock.callCount(), 1);
 });
+
+test('reuses upstream Keep-Alive sockets across sequential API proxy requests', async t => {
+  let connections = 0;
+  const upstream = createServer((req, res) => {
+    res.setHeader('content-type', 'text/plain');
+    res.end(`ok:${req.url}`);
+  });
+  upstream.on('connection', () => { connections++; });
+  const upBase = await start(upstream, t);
+  const base = await start(createProxyServer({ env: localEnv }), t);
+
+  const r1 = await fetch(proxied(`${upBase}/one`, base));
+  assert.equal(await r1.text(), 'ok:/one');
+  const r2 = await fetch(proxied(`${upBase}/two`, base));
+  assert.equal(await r2.text(), 'ok:/two');
+  const r3 = await fetch(proxied(`${upBase}/three`, base));
+  assert.equal(await r3.text(), 'ok:/three');
+  assert.equal(connections, 1);
+});

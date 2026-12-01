@@ -1,8 +1,8 @@
 import { lookup } from 'node:dns/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer, request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,7 +58,7 @@ function pinnedLookup(resolve, allowPrivate) {
   };
 }
 
-function requestUpstream(target, method, headers, body, signal, resolve, config, openDownload) {
+function requestUpstream(target, method, headers, body, signal, resolve, config, openDownload, agents) {
   return new Promise((resolveResponse, reject) => {
     const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
     const fields = {
@@ -68,11 +68,14 @@ function requestUpstream(target, method, headers, body, signal, resolve, config,
       ...Object.fromEntries(headers),
     };
     if (body) fields['transfer-encoding'] = 'chunked';
+    // Reuse warm HTTP/HTTPS Keep-Alive sockets for allowlisted API traffic (avoids multi-second TLS
+    // handshakes on every translation batch), while keeping open PDF downloads isolated per request.
+    const agent = openDownload ? false : (agents?.[target.protocol] ?? false);
     const outbound = send(target, {
       method,
       headers: fields,
       signal,
-      agent: false,
+      agent,
       autoSelectFamily: true,
       autoSelectFamilyAttemptTimeout: 500,
       lookup: pinnedLookup(resolve, config.allowPrivate),
@@ -150,7 +153,18 @@ async function sendDownload(response, upstream, headers, cors, hasBody, config, 
 
 export function createProxyServer({ env = process.env, resolve = lookup } = {}) {
   const config = proxyConfig(env);
-  return createServer(async (request, response) => {
+  const agentOpts = {
+    keepAlive: true,
+    keepAliveMsecs: 15_000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
+    timeout: 30_000,
+  };
+  const agents = {
+    'http:': new HttpAgent(agentOpts),
+    'https:': new HttpsAgent(agentOpts),
+  };
+  const server = createServer(async (request, response) => {
     const started = performance.now();
     const controller = new AbortController();
     let host = '-';
@@ -194,7 +208,7 @@ export function createProxyServer({ env = process.env, resolve = lookup } = {}) 
       let upstreamFields;
       for (let redirects = 0; ; redirects++) {
         upstream = await requestUpstream(target, request.method, headers, body,
-          controller.signal, resolve, config, openDownload);
+          controller.signal, resolve, config, openDownload, agents);
         upstreamFields = new Headers();
         for (let i = 0; i < upstream.rawHeaders.length; i += 2) {
           upstreamFields.append(upstream.rawHeaders[i], upstream.rawHeaders[i + 1]);
@@ -239,6 +253,11 @@ export function createProxyServer({ env = process.env, resolve = lookup } = {}) 
       response.end(await failure.text());
     }
   });
+  server.once('close', () => {
+    agents['http:'].destroy();
+    agents['https:'].destroy();
+  });
+  return server;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
