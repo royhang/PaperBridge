@@ -14,7 +14,7 @@ import { checkSyncServer, loginAccount, logoutAccount, registerAccount, syncNow,
 import { download } from '../services/export';
 import { describeError } from '../services/translate';
 import { APP_VERSION, checkForUpdates, type UpdateInfo } from '../services/update';
-import { DEFAULT_PROMPTS, defaultProxyUrl, useSettings, type PromptTemplates } from '../store/settings';
+import { DEFAULT_PROMPTS, defaultProxyUrl, normalizeChatSystem, useSettings, type PromptTemplates } from '../store/settings';
 import { useSync, type PdfPrefetchMode } from '../store/sync';
 import { useEscape } from '../lib/useEscape';
 import { Icon } from './Icon';
@@ -1604,10 +1604,10 @@ function TranslateSection() {
 function PromptsSection() {
   const prompts = useSettings((s) => s.prompts);
   const set = useSettings((s) => s.set);
-  const fields: { key: keyof PromptTemplates; label: string; vars: string }[] = [
+  const fields: { key: keyof PromptTemplates; label: string; vars: string; note?: string }[] = [
     { key: 'translateSystem', label: '翻译', vars: '{{from}} {{to}} {{glossary}} {{context}}' },
     { key: 'explainSystem', label: '解释', vars: '{{to}}' },
-    { key: 'chatSystem', label: '问答', vars: '{{to}} {{title}}' },
+    { key: 'chatSystem', label: '问答', vars: '{{to}} {{title}}', note: '问答面板的「原文 + 领域拓展 / 严格仅原文」模式规则会自动附加在末尾' },
   ];
   return (
     <>
@@ -1624,6 +1624,7 @@ function PromptsSection() {
               恢复默认
             </button>
           </div>
+          {f.note && <div className="hint">{f.note}</div>}
           <textarea
             className="textarea"
             rows={7}
@@ -1906,11 +1907,11 @@ function DataSection() {
           <button
             className="btn"
             onClick={() => {
-              const { providers, translateProviderId, chatProviderId, sourceLang, targetLang, proxyUrl, selectionAction, theme, concurrency, batchSize, prompts, readerFontSize } =
+              const { providers, translateProviderId, chatProviderId, sourceLang, targetLang, proxyUrl, selectionAction, theme, concurrency, batchSize, prompts, chatMode, readerFontSize } =
                 useSettings.getState();
               download(
                 'paperbridge-settings.json',
-                JSON.stringify({ providers, translateProviderId, chatProviderId, sourceLang, targetLang, proxyUrl, selectionAction, theme, concurrency, batchSize, prompts, readerFontSize }, null, 2),
+                JSON.stringify({ providers, translateProviderId, chatProviderId, sourceLang, targetLang, proxyUrl, selectionAction, theme, concurrency, batchSize, prompts, chatMode, readerFontSize }, null, 2),
                 'application/json',
               );
             }}
@@ -1930,6 +1931,9 @@ function DataSection() {
                 try {
                   const data = JSON.parse(await f.text());
                   if (!Array.isArray(data.providers)) throw new Error('格式不正确');
+                  if (data.prompts?.chatSystem) {
+                    data.prompts = { ...data.prompts, chatSystem: normalizeChatSystem(String(data.prompts.chatSystem)) };
+                  }
                   useSettings.getState().set(data);
                   setMsg('已导入设置');
                 } catch (err) {

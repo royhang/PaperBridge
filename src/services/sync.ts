@@ -3,7 +3,7 @@ import { desktop } from '../lib/desktop';
 import { hasWebCryptoSubtle } from '../lib/sha256';
 import { useLibrary } from '../store/library';
 import { useReader } from '../store/reader';
-import { useSettings, type Settings } from '../store/settings';
+import { normalizeChatSystem, useSettings, type Settings } from '../store/settings';
 import { emptyDirty, emptyTombstones, useSync, type DirtyMap, type PdfPrefetchMode, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
 import { useTabs } from '../store/tabs';
 
@@ -19,6 +19,7 @@ const SYNCED_SETTING_KEYS = [
   'concurrency',
   'batchSize',
   'prompts',
+  'chatMode',
   'readerFontSize',
   'autoTerms',
   'tagColors',
@@ -441,6 +442,7 @@ function pickSyncedSettings(s: Settings): SyncedSettings {
     concurrency: s.concurrency,
     batchSize: s.batchSize,
     prompts: s.prompts,
+    chatMode: s.chatMode ?? 'extended',
     readerFontSize: s.readerFontSize,
     autoTerms: s.autoTerms,
     tagColors: s.tagColors ?? {},
@@ -848,7 +850,10 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
             if (remote.settings.updatedAt > localTs) {
               const dec = await decryptPayload<Partial<SyncedSettings>>(remote.settings.encrypted, sync.encKeyB64);
               if (dec && Array.isArray(dec.providers)) {
-                useSettings.getState().set(dec);
+                const next = dec.prompts?.chatSystem
+                  ? { ...dec, prompts: { ...dec.prompts, chatSystem: normalizeChatSystem(dec.prompts.chatSystem) } }
+                  : dec;
+                useSettings.getState().set(next);
                 useSync.getState().set({ settingsUpdatedAt: remote.settings.updatedAt });
               }
             }

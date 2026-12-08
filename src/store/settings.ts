@@ -5,6 +5,7 @@ import type { LangCode, ProviderConfig } from '../providers/types';
 export type Theme = 'system' | 'light' | 'dark';
 export type PdfTheme = 'auto' | 'original' | 'parchment' | 'dim' | 'dark';
 export type SelectionAction = 'popup' | 'auto-translate' | 'none';
+export type ChatMode = 'extended' | 'strict';
 export type TagColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
 
 export const MAX_CONCURRENCY = 3;
@@ -37,6 +38,8 @@ export interface PromptTemplates {
   chatSystem: string;
 }
 
+export const LEGACY_CHAT_SYSTEM = `You are a research assistant helping the user read the paper "{{title}}". Answer in {{to}} using concise Markdown, grounded in the paper text provided. When citing, refer to the page number like (p.3). If the paper does not contain the answer, say so. Use $...$ / $$...$$ for math.`;
+
 export const DEFAULT_PROMPTS: PromptTemplates = {
   translateSystem: `You are a professional academic translator. Translate the user's text from {{from}} into {{to}}.
 Rules:
@@ -45,8 +48,13 @@ Rules:
 - Fix broken words caused by PDF line breaks.
 - Output ONLY the translation.{{glossary}}{{context}}`,
   explainSystem: `You are a patient research mentor. The user selected a passage from an academic paper. Explain it in {{to}}: what it means, key terms, and any formulas or notation, using concise Markdown. Use $...$ for inline math.`,
-  chatSystem: `You are a research assistant helping the user read the paper "{{title}}". Answer in {{to}} using concise Markdown, grounded in the paper text provided. When citing, refer to the page number like (p.3). If the paper does not contain the answer, say so. Use $...$ / $$...$$ for math.`,
+  chatSystem: `You are a research assistant helping the user read the paper "{{title}}". Answer in {{to}} using concise Markdown. When citing facts from the paper, refer to the page number like (p.3). Use $...$ / $$...$$ for math.`,
 };
+
+/** Migrate the legacy strict-only default chat prompt without clobbering user customizations. */
+export function normalizeChatSystem(tpl: string): string {
+  return tpl.trim() === LEGACY_CHAT_SYSTEM ? DEFAULT_PROMPTS.chatSystem : tpl;
+}
 
 export interface Settings {
   providers: ProviderConfig[];
@@ -67,6 +75,8 @@ export interface Settings {
   /** Paragraphs per LLM request in full-text mode. */
   batchSize: number;
   prompts: PromptTemplates;
+  /** Q&A answering mode: extended (paper + domain knowledge, default) or strict (paper text only). */
+  chatMode: ChatMode;
   readerFontSize: number;
   /** extract the paper's key terms into its glossary before a fresh full-text translation */
   autoTerms: boolean;
@@ -107,6 +117,7 @@ export const useSettings = create<SettingsStore>()(
       concurrency: 3,
       batchSize: 6,
       prompts: DEFAULT_PROMPTS,
+      chatMode: 'extended',
       readerFontSize: 15,
       autoTerms: true,
       tagColors: {},
@@ -142,12 +153,15 @@ export const useSettings = create<SettingsStore>()(
       version: 1,
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<Settings>;
+        const mergedPrompts = { ...DEFAULT_PROMPTS, ...(p.prompts ?? {}) };
+        mergedPrompts.chatSystem = normalizeChatSystem(mergedPrompts.chatSystem);
         return {
           ...current,
           ...p,
           concurrency: clampConcurrency(p.concurrency ?? current.concurrency),
           pdfTheme: p.pdfTheme ?? current.pdfTheme,
-          prompts: { ...DEFAULT_PROMPTS, ...(p.prompts ?? {}) },
+          chatMode: p.chatMode === 'strict' ? 'strict' : 'extended',
+          prompts: mergedPrompts,
         };
       },
     },

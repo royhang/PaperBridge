@@ -3,9 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import { db, uid, type ChatRecord } from '../../db/db';
 import { openSettings } from '../../lib/nav';
 import { buildPaperContext, type PageText } from '../../lib/bm25';
+import { buildChatSystemPrompt, CHAT_MODE_TEMPERATURE } from '../../lib/chatPrompt';
 import { getDocumentPages } from '../../pdf/loader';
 import type { ChatMessage } from '../../providers/types';
-import { describeError, fillTemplate, getChatLLM, langLabel } from '../../services/translate';
+import { describeError, getChatLLM, langLabel } from '../../services/translate';
 import { useReader } from '../../store/reader';
 import { useSettings } from '../../store/settings';
 import { Icon } from '../Icon';
@@ -26,6 +27,8 @@ export function ChatPanel() {
   const docId = useReader((s) => s.docId);
   const pdf = useReader((s) => s.pdf);
   const title = useReader((s) => s.title);
+  const chatMode = useSettings((s) => s.chatMode);
+  const setSettings = useSettings((s) => s.set);
   const chats = useLiveQuery(
     () => (docId ? db.chats.where('docId').equals(docId).reverse().sortBy('updatedAt') : []),
     [docId],
@@ -120,11 +123,18 @@ export function ChatPanel() {
         paperContext = `\n\n<paper>\n${built.context}\n</paper>`;
       }
       ctrl.signal.throwIfAborted();
-      const system = fillTemplate(s.prompts.chatSystem, { to: langLabel(s.targetLang), title }) + paperContext;
+      const mode = s.chatMode ?? 'extended';
+      const system = buildChatSystemPrompt({
+        template: s.prompts.chatSystem,
+        to: langLabel(s.targetLang),
+        title,
+        mode,
+        paperContext,
+      });
       for await (const d of llm.provider.chat({
         messages: [{ role: 'system', content: system }, ...history.slice(-20)],
         signal: ctrl.signal,
-        temperature: llm.cfg.temperature ?? 0.4,
+        temperature: llm.cfg.temperature ?? CHAT_MODE_TEMPERATURE[mode],
       })) {
         out += d;
         setStreaming(out);
@@ -180,7 +190,7 @@ export function ChatPanel() {
       <div className="chat-list" ref={listRef}>
         {messages.length === 0 && streaming === null && (
           <div className="empty" style={{ paddingTop: 16 }}>
-            <p>基于整篇论文内容提问。</p>
+            <p>{chatMode === 'extended' ? '基于论文内容提问，并结合领域知识做补充分析。' : '严格仅依据论文原文回答，适合严谨核查。'}</p>
             <div className="quick-actions" style={{ justifyContent: 'center' }}>
               {QUICK.map((q) => (
                 <button key={q.label} className="chip" onClick={() => void send(q.prompt, true)}>
@@ -217,6 +227,28 @@ export function ChatPanel() {
       </div>
       <div className="chat-input">
         <div className="row" style={{ gap: 6, marginBottom: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="filter-group" role="group" aria-label="问答模式">
+            <button
+              type="button"
+              className={`filter-pill${chatMode === 'extended' ? ' active' : ''}`}
+              disabled={streaming !== null}
+              aria-pressed={chatMode === 'extended'}
+              title="默认模式：先依据论文原文作答并标页码；当原文未明说或涉及选型动机、背景对比时，结合领域知识补充分析并明确区分原文与推断"
+              onClick={() => setSettings({ chatMode: 'extended' })}
+            >
+              原文 + 领域拓展
+            </button>
+            <button
+              type="button"
+              className={`filter-pill${chatMode === 'strict' ? ' active' : ''}`}
+              disabled={streaming !== null}
+              aria-pressed={chatMode === 'strict'}
+              title="严谨查证模式：严格只依据论文原文作答并标页码；文中未提及则直接说明，不做外部推断"
+              onClick={() => setSettings({ chatMode: 'strict' })}
+            >
+              严格仅原文
+            </button>
+          </div>
           <button
             type="button"
             className={`filter-pill${includeFullText ? ' active' : ''}`}
@@ -251,7 +283,11 @@ export function ChatPanel() {
           <textarea
             ref={inputRef}
             className="textarea"
-            placeholder="就这篇论文提问…（Enter 发送，Shift+Enter 换行）"
+            placeholder={
+              chatMode === 'extended'
+                ? '就这篇论文提问，可探讨背景、对比或延展问题…（Enter 发送，Shift+Enter 换行）'
+                : '严格按论文原文查证提问…（Enter 发送，Shift+Enter 换行）'
+            }
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
