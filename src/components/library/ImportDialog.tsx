@@ -84,7 +84,7 @@ export function ImportDialog({
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && !running && onClose()}>
-      <div className="dialog" style={{ width: 'min(640px, 100%)' }} role="dialog" aria-label="导入文献">
+      <div className="pb-dialog" style={{ width: 'min(640px, 100%)' }} role="dialog" aria-label="导入文献">
         <div className="dialog-head">
           导入文献
           <div className="spacer" />

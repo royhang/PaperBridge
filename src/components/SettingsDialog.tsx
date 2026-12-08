@@ -157,7 +157,7 @@ export function SettingsDialog({ initial, onClose }: { initial: SettingsSection;
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog settings-dialog" role="dialog" aria-label="设置">
+      <div className="pb-dialog settings-dialog" role="dialog" aria-label="设置">
         <div className="dialog-head">
           设置
           <div className="spacer" />

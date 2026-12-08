@@ -890,18 +890,19 @@ a {
   z-index: 100;
   padding: 16px;
 }
-.dialog {
+.pb-dialog {
   width: min(860px, 100%);
   max-height: min(88vh, 900px);
   display: flex;
   flex-direction: column;
   background: var(--bg-elev);
+  color: var(--fg);
   border-radius: 12px;
   box-shadow: var(--shadow);
   border: 1px solid var(--border);
   overflow: hidden;
 }
-.dialog.settings-dialog {
+.pb-dialog.settings-dialog {
   height: min(620px, 86dvh);
 }
 .lan-card {
@@ -3026,7 +3027,7 @@ body {
   .overlay {
     padding: 8px;
   }
-  .dialog.settings-dialog {
+  .pb-dialog.settings-dialog {
     height: min(760px, 94dvh);
   }
   .lan-url-row {
