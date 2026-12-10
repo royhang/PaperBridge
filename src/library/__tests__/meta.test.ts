@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   crossrefToMeta,
   extractIdentifiers,
+  fileNameStem,
   guessMetaFromPdf,
+  hasCollidingPdfTitle,
   normalizeTitleForDedupe,
   parseArxivAtom,
   parseIdentifierInput,
+  resolveNonCollidingTitle,
   splitAuthorName,
   titleFromLayout,
   type TextRun,
@@ -262,5 +265,53 @@ describe('PDF heuristics and names', () => {
     const noisy = 'July 27 - August 1, 2025 ©2025 ACL\nSome other line';
     expect(guessMetaFromPdf({ Title: '' }, noisy, 'paper.pdf', 'Accurate Layout Title').title).toBe('Accurate Layout Title');
     expect(guessMetaFromPdf({ Title: 'Embedded Real Title' }, noisy, 'paper.pdf', 'Accurate Layout Title').title).toBe('Embedded Real Title');
+  });
+});
+
+describe('import title collision fallback', () => {
+  it('extracts clean filename stem without path or extension', () => {
+    expect(fileNameStem('Chapter 02 - Finite Automata.PDF')).toBe('Chapter 02 - Finite Automata');
+    expect(fileNameStem('docs/slides/Week03.pdf')).toBe('Week03');
+    expect(fileNameStem('C:\\course\\Lecture 1.pdf')).toBe('Lecture 1');
+    expect(fileNameStem('  ')).toBe('');
+  });
+
+  it('falls back to original filename when extracted title collides with an existing active PDF', () => {
+    const existing = [
+      { id: 'd1', title: 'ELEMENTS OF THE THEORY OF COMPUTATION', meta: { title: 'ELEMENTS OF THE THEORY OF COMPUTATION' }, hasPdf: true, hash: 'h1' },
+    ];
+    expect(
+      resolveNonCollidingTitle('Elements of the Theory of Computation', 'Ch02_Finite_Automata.pdf', existing, { exceptId: 'd2', hash: 'h2' }),
+    ).toEqual({ title: 'Ch02_Finite_Automata', fellBackToFileName: true });
+
+    // Subsequent chapters also collide against d1 and preserve their own filenames
+    expect(
+      resolveNonCollidingTitle('ELEMENTS OF THE THEORY OF COMPUTATION', 'Ch03_Context_Free.pdf', existing, { exceptId: 'd3', hash: 'h3' }),
+    ).toEqual({ title: 'Ch03_Context_Free', fellBackToFileName: true });
+  });
+
+  it('keeps extracted title when there is no active different-hash PDF collision', () => {
+    const docs = [
+      { id: 'd-trash', title: 'ELEMENTS OF THE THEORY OF COMPUTATION', hasPdf: true, hash: 'h-trash', deletedAt: 1000 },
+      { id: 'd-meta', title: 'ELEMENTS OF THE THEORY OF COMPUTATION', hasPdf: false },
+      { id: 'd-same-hash', title: 'ELEMENTS OF THE THEORY OF COMPUTATION', hasPdf: true, hash: 'h-new' },
+      { id: 'd-self', title: 'ELEMENTS OF THE THEORY OF COMPUTATION', hasPdf: true, hash: 'h-self' },
+    ];
+    expect(hasCollidingPdfTitle('ELEMENTS OF THE THEORY OF COMPUTATION', docs, { exceptId: 'd-self', hash: 'h-new' })).toBe(false);
+    expect(
+      resolveNonCollidingTitle('ELEMENTS OF THE THEORY OF COMPUTATION', 'Ch02.pdf', docs, { exceptId: 'd-self', hash: 'h-new' }),
+    ).toEqual({ title: 'ELEMENTS OF THE THEORY OF COMPUTATION', fellBackToFileName: false });
+  });
+
+  it('does not mark fallback when filename stem already matches candidate title or is blank', () => {
+    const existing = [{ id: 'd1', title: 'Same Name', hasPdf: true, hash: 'h1' }];
+    expect(resolveNonCollidingTitle('Same Name', 'Same Name.pdf', existing, { exceptId: 'd2', hash: 'h2' })).toEqual({
+      title: 'Same Name',
+      fellBackToFileName: false,
+    });
+    expect(resolveNonCollidingTitle('Same Name', '   ', existing, { exceptId: 'd2', hash: 'h2' })).toEqual({
+      title: 'Same Name',
+      fellBackToFileName: false,
+    });
   });
 });

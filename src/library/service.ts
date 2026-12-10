@@ -6,7 +6,7 @@ import { useSettings } from '../store/settings';
 import { parseBibTeX } from './bibtex';
 import { parseCnkiFileName, parseReferences } from './cnki';
 import type { FolderPdfItem } from './folder';
-import { crossrefToMeta, extractIdentifiers, guessMetaFromPdf, normalizeTitleForDedupe, parseArxivAtom, parseIdentifierInput, titleFromLayout, type TextRun } from './meta';
+import { crossrefToMeta, extractIdentifiers, fileNameStem, guessMetaFromPdf, hasCollidingPdfTitle, normalizeTitleForDedupe, parseArxivAtom, parseIdentifierInput, resolveNonCollidingTitle, titleFromLayout, type TextRun } from './meta';
 import { NetError, getJson, proxyGet } from './net';
 import type { MetaSource, PaperMeta } from './types';
 
@@ -167,6 +167,13 @@ export async function enrichMetadata(docId: string, opts: { force?: boolean; sig
   if (!found) return false;
   // keep identifiers we already know if the lookup lacks them
   const meta: PaperMeta = { ...doc.meta, ...stripEmpty(found), doi: found.doi ?? doc.meta.doi, arxivId: found.arxivId ?? doc.meta.arxivId };
+  if (!opts.force && found.title) {
+    const existingDocs = await db.docs.toArray();
+    if (hasCollidingPdfTitle(found.title, existingDocs, { exceptId: doc.id, hash: doc.hash })) {
+      const safeTitle = fileNameStem(doc.fileName) || doc.title;
+      meta.title = safeTitle;
+    }
+  }
   await db.docs.update(docId, { meta, title: meta.title || doc.title, metaSource: source, updatedAt: Date.now() });
   return true;
 }
@@ -184,7 +191,7 @@ export interface ImportResult {
 }
 
 /** Store PDF bytes on a doc (new or existing metadata-only entry) and index its text. */
-async function attachBytes(doc: DocRecord, buf: ArrayBuffer, fileName: string): Promise<DocRecord> {
+async function attachBytes(doc: DocRecord, buf: ArrayBuffer, fileName: string): Promise<{ doc: DocRecord; titleFellBack: boolean }> {
   const hash = await sha256Hex(buf);
   const { openPdf, readTitle } = await import('../pdf/loader');
   const task = openPdf(buf.slice(0));
@@ -199,32 +206,42 @@ async function attachBytes(doc: DocRecord, buf: ArrayBuffer, fileName: string): 
     }
     const guess = guessMetaFromPdf(info, first, fileName, layoutTitle);
     const fallbackTitle = await readTitle(pdf, fileName);
-    // Fill only what is missing — existing (e.g. BibTeX/Crossref) metadata wins.
-    const meta: PaperMeta = {
-      ...doc.meta,
-      title: doc.meta.title || guess.title || fallbackTitle,
-      authors: doc.meta.authors.length ? doc.meta.authors : (guess.authors ?? []),
-      year: doc.meta.year ?? guess.year,
-      doi: doc.meta.doi ?? guess.doi,
-      arxivId: doc.meta.arxivId ?? guess.arxivId,
-    };
-    const updated: DocRecord = {
-      ...doc,
-      meta,
-      title: meta.title,
-      fileName,
-      size: buf.byteLength,
-      pageCount: pdf.numPages,
-      hash,
-      hasPdf: true,
-      updatedAt: Date.now(),
-    };
+    const extractedTitle = guess.title || fallbackTitle;
+    let updated!: DocRecord;
+    let titleFellBack = false;
     await db.transaction('rw', db.docs, db.blobs, async () => {
+      let resolvedTitle = doc.meta.title;
+      if (!resolvedTitle) {
+        const existingDocs = await db.docs.toArray();
+        const resolved = resolveNonCollidingTitle(extractedTitle, fileName, existingDocs, { exceptId: doc.id, hash });
+        resolvedTitle = resolved.title;
+        titleFellBack = resolved.fellBackToFileName;
+      }
+      // Fill only what is missing — existing (e.g. BibTeX/Crossref) metadata wins.
+      const meta: PaperMeta = {
+        ...doc.meta,
+        title: resolvedTitle,
+        authors: doc.meta.authors.length ? doc.meta.authors : (guess.authors ?? []),
+        year: doc.meta.year ?? guess.year,
+        doi: doc.meta.doi ?? guess.doi,
+        arxivId: doc.meta.arxivId ?? guess.arxivId,
+      };
+      updated = {
+        ...doc,
+        meta,
+        title: meta.title,
+        fileName,
+        size: buf.byteLength,
+        pageCount: pdf.numPages,
+        hash,
+        hasPdf: true,
+        updatedAt: Date.now(),
+      };
       await db.docs.put(updated);
       await db.blobs.put({ id: doc.id, blob: new Blob([buf], { type: 'application/pdf' }) });
     });
     void indexDocText(doc.id, pdf).finally(() => void task.destroy());
-    return updated;
+    return { doc: updated, titleFellBack };
   } catch (e) {
     void task.destroy();
     throw e;
@@ -254,7 +271,7 @@ export async function importPdfBytes(
   const lookupMeta = opts.meta ?? (cnkiGuess.title ? { title: cnkiGuess.title } : undefined);
   const existing = lookupMeta ? await findDuplicate(lookupMeta) : undefined;
   if (existing && !existing.hasPdf) {
-    const d = await attachBytes(existing, buf, fileName);
+    const { doc: d } = await attachBytes(existing, buf, fileName);
     if (opts.collectionId && !d.collectionIds.includes(opts.collectionId)) {
       await db.docs.update(d.id, { collectionIds: [...d.collectionIds, opts.collectionId], updatedAt: Date.now() });
     }
@@ -263,8 +280,8 @@ export async function importPdfBytes(
   const doc = newDoc(opts.meta ?? { title: '', authors: [], type: 'other' }, opts.metaSource ?? 'pdf', {
     collectionIds: opts.collectionId ? [opts.collectionId] : [],
   });
-  const saved = await attachBytes(doc, buf, fileName);
-  if (!opts.meta && (saved.meta.doi || saved.meta.arxivId)) {
+  const { doc: saved, titleFellBack } = await attachBytes(doc, buf, fileName);
+  if (!opts.meta && !titleFellBack && (saved.meta.doi || saved.meta.arxivId)) {
     // best effort, in the background
     void enrichMetadata(saved.id).catch((e) => console.info('metadata lookup skipped:', (e as Error).message));
   }
@@ -581,7 +598,7 @@ export async function saveConnectorItem(payload: ConnectorSavePayload): Promise<
     });
     if (pdfBuf && !existing.hasPdf) {
       const fresh = (await db.docs.get(existing.id))!;
-      const attached = await attachBytes(fresh, pdfBuf, fileName);
+      const { doc: attached } = await attachBytes(fresh, pdfBuf, fileName);
       return { docId: attached.id, title: attached.title, duplicate: true, hasPdf: true };
     }
     return { docId: existing.id, title: mergedMeta.title || existing.title, duplicate: true, hasPdf: existing.hasPdf };

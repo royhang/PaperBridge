@@ -212,6 +212,52 @@ export function normalizeTitleForDedupe(title: string): string {
   return title.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '');
 }
 
+export function fileNameStem(fileName: string): string {
+  return (fileName.split(/[/\\]/).at(-1) ?? '').replace(/\.pdf$/i, '').trim();
+}
+
+export interface TitleCollisionCandidate {
+  id: string;
+  title: string;
+  meta?: { title?: string };
+  hasPdf?: boolean;
+  hash?: string;
+  deletedAt?: number;
+}
+
+/** Check whether a candidate title collides with any active different-hash PDF already in the library. */
+export function hasCollidingPdfTitle(
+  title: string,
+  docs: ReadonlyArray<TitleCollisionCandidate>,
+  opts: { exceptId?: string; hash?: string } = {},
+): boolean {
+  const norm = normalizeTitleForDedupe(title);
+  if (norm.length < 2) return false;
+  return docs.some((d) => {
+    if (d.deletedAt || !d.hasPdf) return false;
+    if (opts.exceptId && d.id === opts.exceptId) return false;
+    if (opts.hash && d.hash && d.hash === opts.hash) return false;
+    return normalizeTitleForDedupe(d.title) === norm || normalizeTitleForDedupe(d.meta?.title ?? '') === norm;
+  });
+}
+
+/** Fall back to the original PDF filename stem when an auto-extracted title collides with an existing PDF. */
+export function resolveNonCollidingTitle(
+  candidateTitle: string,
+  fileName: string,
+  docs: ReadonlyArray<TitleCollisionCandidate>,
+  opts: { exceptId?: string; hash?: string } = {},
+): { title: string; fellBackToFileName: boolean } {
+  const stem = fileNameStem(fileName);
+  if (!stem || normalizeTitleForDedupe(stem) === normalizeTitleForDedupe(candidateTitle)) {
+    return { title: candidateTitle, fellBackToFileName: false };
+  }
+  if (hasCollidingPdfTitle(candidateTitle, docs, opts)) {
+    return { title: stem, fellBackToFileName: true };
+  }
+  return { title: candidateTitle, fellBackToFileName: false };
+}
+
 function plausiblePdfTitle(title: string, fileName: string): boolean {
   const stem = (fileName.split(/[/\\]/).at(-1) ?? '').replace(/\.pdf$/i, '');
   return title.length > 3
