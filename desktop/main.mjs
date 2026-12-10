@@ -342,6 +342,7 @@ function createWindow() {
   });
   // only our own pages load in the window; everything else goes to the system browser
   win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('blob:')) return { action: 'allow' };
     if (/^https?:|^mailto:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
@@ -359,6 +360,10 @@ function createWindow() {
   win.on('resize', later);
   win.on('move', later);
   win.on('close', saveBounds);
+  win.on('closed', () => {
+    win = null;
+    rendererReady = false;
+  });
   win.loadURL(`${ORIGIN}/index.html`);
 }
 

@@ -13,7 +13,9 @@
     "dist:win": "node scripts/prepare.mjs && electron-builder --win zip --x64",
     "dist:win-setup": "node scripts/prepare.mjs && electron-builder --win nsis --x64",
     "dist:linux": "node scripts/prepare.mjs && electron-builder --linux AppImage --x64",
-    "dist:mac": "node scripts/prepare.mjs && electron-builder --mac dmg"
+    "dist:mac": "node scripts/prepare.mjs && electron-builder --mac dmg --arm64 --x64",
+    "dist:mac-arm64": "node scripts/prepare.mjs && electron-builder --mac dmg --arm64",
+    "dist:mac-x64": "node scripts/prepare.mjs && electron-builder --mac dmg --x64"
   },
   "build": {
     "appId": "io.github.paperbridge.desktop",
@@ -47,7 +49,8 @@
       "category": "Education"
     },
     "mac": {
-      "category": "public.app-category.education"
+      "category": "public.app-category.education",
+      "identity": null
     },
     "fileAssociations": [
       {

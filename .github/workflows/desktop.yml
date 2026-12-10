@@ -1,0 +1,140 @@
+name: Build Desktop Apps (Windows & macOS)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
+
+      - name: Install web dependencies & build dist
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install desktop dependencies & run LAN tests
+        run: |
+          pnpm -C desktop install --frozen-lockfile
+          pnpm test:lan
+
+      - name: Package Windows portable ZIP and NSIS installer
+        run: |
+          pnpm -C desktop dist:win
+          pnpm -C desktop dist:win-setup
+
+      - name: Verify Windows release artifacts
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          ZIP="desktop/release/PaperBridge-${VERSION}-win-x64.zip"
+          EXE="desktop/release/PaperBridge-Setup-${VERSION}-x64.exe"
+          test -f "$ZIP"
+          test -f "$EXE"
+          ls -lh "$ZIP" "$EXE"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "exe=$EXE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Windows workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperBridge-${{ steps.pkg.outputs.version }}-windows
+          path: |
+            ${{ steps.pkg.outputs.zip }}
+            ${{ steps.pkg.outputs.exe }}
+
+      - name: Attach Windows installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.pkg.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" "${{ steps.pkg.outputs.exe }}" --clobber
+            echo "Uploaded Windows artifacts to release $TAG"
+          else
+            echo "Release $TAG does not exist yet; artifacts are available in workflow run."
+          fi
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
+
+      - name: Install web dependencies & build dist
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install desktop dependencies & run LAN tests
+        run: |
+          pnpm -C desktop install --frozen-lockfile
+          pnpm test:lan
+
+      - name: Package macOS Apple Silicon (arm64) & Intel (x64) DMGs
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: pnpm -C desktop dist:mac
+
+      - name: Verify macOS release artifacts
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          ARM="desktop/release/PaperBridge-${VERSION}-mac-arm64.dmg"
+          X64="desktop/release/PaperBridge-${VERSION}-mac-x64.dmg"
+          test -f "$ARM"
+          test -f "$X64"
+          ls -lh "$ARM" "$X64"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "arm=$ARM" >> "$GITHUB_OUTPUT"
+          echo "x64=$X64" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperBridge-${{ steps.pkg.outputs.version }}-macos
+          path: |
+            ${{ steps.pkg.outputs.arm }}
+            ${{ steps.pkg.outputs.x64 }}
+
+      - name: Attach macOS DMGs to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.pkg.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.pkg.outputs.arm }}" "${{ steps.pkg.outputs.x64 }}" --clobber
+            echo "Uploaded macOS artifacts to release $TAG"
+          else
+            echo "Release $TAG does not exist yet; artifacts are available in workflow run."
+          fi
