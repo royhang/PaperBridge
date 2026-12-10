@@ -3,12 +3,12 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { degrees, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRef, PDFString } from 'pdf-lib';
+import { degrees, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRef, PDFString } from 'pdf-lib';
 import type { PDFObject, PDFPage } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { expect, it } from 'vitest';
-import { assembleInterleaved, assembleSideBySide } from '../assemble';
+import { assembleInterleaved, assembleSideBySide, hidePageLinkBorders } from '../assemble';
 
 const name = PDFName.of;
 const uri = 'https://example.org/a?x=1&y=2';
@@ -211,6 +211,70 @@ it.each(assemblers)('$mode preserves synthetic outlines, named destinations, lin
     }
   }
   expect(linkRefs.size).toBe(9);
+});
+
+it('hides colored hyperref link borders on translated pages while keeping original borders and link targets intact', async () => {
+  const doc = await PDFDocument.create();
+  const ctx = doc.context;
+  const page = doc.addPage();
+  page.setMediaBox(0, 0, 200, 160);
+  page.drawText('Original text', { x: 20, y: 100, size: 11 });
+
+  addAnnot(page, 'Link', [10, 90, 80, 110], {
+    Border: ctx.obj([0, 0, 1]),
+    BS: ctx.obj({ W: 1 }),
+    C: ctx.obj([0, 1, 0]),
+    AP: ctx.obj({ N: ctx.register(ctx.stream('q Q')) }),
+    A: ctx.obj({ S: 'URI', URI: PDFString.of(uri) }),
+  });
+  addAnnot(page, 'Text', [120, 90, 140, 110], {
+    C: ctx.obj([1, 1, 0]),
+    Contents: PDFString.of('User note'),
+  });
+
+  const origBytes = await doc.save();
+
+  // Direct mono / reader single-page translation strips Link borders on the page itself
+  const monoDoc = await PDFDocument.load(origBytes);
+  hidePageLinkBorders(monoDoc.getPage(0));
+  const monoLink = monoDoc.context.lookup(monoDoc.getPage(0).node.Annots()!.asArray()[0], PDFDict);
+  const monoNote = monoDoc.context.lookup(monoDoc.getPage(0).node.Annots()!.asArray()[1], PDFDict);
+  expect(monoLink.lookup(name('Border'), PDFArray).asArray().map((n) => (n as { asNumber?: () => number }).asNumber?.())).toEqual([0, 0, 0]);
+  expect((monoLink.lookup(name('BS'), PDFDict).get(name('W')) as { asNumber?: () => number }).asNumber?.()).toBe(0);
+  expect(monoLink.has(name('C'))).toBe(false);
+  expect(monoLink.has(name('AP'))).toBe(false);
+  expect(monoLink.has(name('A'))).toBe(true);
+  expect(monoNote.has(name('C'))).toBe(true);
+
+  // Interleaved: page 0 (original) keeps colored border; page 1 (translated) hides border
+  const orig = await PDFDocument.load(origBytes);
+  const trans = await PDFDocument.load(origBytes);
+  await trans.flush();
+  const dual = await assembleInterleaved(trans, orig, new Set([0]));
+  const findFirstLink = (p: PDFPage, d: PDFDocument) =>
+    p.node
+      .Annots()!
+      .asArray()
+      .map((r) => d.context.lookup(r, PDFDict))
+      .find((a) => a.lookup(name('Subtype')) === name('Link'))!;
+  const dualOrigLink = findFirstLink(dual.getPage(0), dual);
+  const dualTransLink = findFirstLink(dual.getPage(1), dual);
+  expect(dualOrigLink.has(name('C'))).toBe(true);
+  expect(dualTransLink.has(name('C'))).toBe(false);
+  expect(dualTransLink.has(name('AP'))).toBe(false);
+  expect((dualTransLink.lookup(name('BS'), PDFDict).get(name('W')) as { asNumber?: () => number }).asNumber?.()).toBe(0);
+
+  // Side-by-side: left (original) keeps colored border; right (translated) hides border
+  const orig2 = await PDFDocument.load(origBytes);
+  const trans2 = await PDFDocument.load(origBytes);
+  await trans2.flush();
+  const side = await assembleSideBySide(trans2, orig2, new Set([0]));
+  const sideLinks = side.getPage(0).node.Annots()!.asArray().map((r) => side.context.lookup(r, PDFDict));
+  expect(sideLinks).toHaveLength(2);
+  expect(sideLinks[0].has(name('C'))).toBe(true);
+  expect(sideLinks[1].has(name('C'))).toBe(false);
+  expect(sideLinks[1].has(name('AP'))).toBe(false);
+  expect((sideLinks[1].lookup(name('BS'), PDFDict).get(name('W')) as { asNumber?: () => number }).asNumber?.()).toBe(0);
 });
 
 interface OutlineItem {

@@ -20,6 +20,35 @@ const destsKey = name('Dests');
 const namesKey = name('Names');
 const actionDestKey = name('D');
 const ownerKey = name('P');
+const borderKey = name('Border');
+const borderStyleKey = name('BS');
+const borderColorKey = name('C');
+const appearanceKey = name('AP');
+
+/**
+ * Strip visible colored borders (e.g. LaTeX hyperref green/red/cyan rectangles) from a Link
+ * annotation while preserving its destination/action so reflowed translated text is not covered.
+ */
+export function hideLinkBorder(annotation: PDFDict, context: PDFContext): void {
+  annotation.set(borderKey, context.obj([0, 0, 0]));
+  annotation.set(borderStyleKey, context.obj({ W: 0 }));
+  annotation.delete(borderColorKey);
+  annotation.delete(appearanceKey);
+}
+
+/** Hide visible borders on every /Link annotation on the given PDF page. */
+export function hidePageLinkBorders(page: PDFPage): void {
+  const annotations = page.node.Annots();
+  if (!annotations) return;
+  const { context } = page.doc;
+  for (const value of annotations.asArray()) {
+    const annotation = context.lookup(value);
+    if (!(annotation instanceof PDFDict)) continue;
+    if (annotation.lookup(name('Subtype')) === name('Link')) {
+      hideLinkBorder(annotation, context);
+    }
+  }
+}
 
 // Offsets follow the operands of each destination, in PDF user space.
 const destinationAxes = new Map<PDFObject, readonly (0 | 1)[]>([
@@ -212,7 +241,7 @@ class SourceCopy {
    * `local`: internal links jump to pages of the same copy as `output` (originals stay among
    * originals) instead of the shared page map's translated target.
    */
-  copyAnnotations(source: PDFPage, output: PDFPage, kind: 'all' | 'links' | 'non-links', offset = origin, local = false): void {
+  copyAnnotations(source: PDFPage, output: PDFPage, kind: 'all' | 'links' | 'non-links', offset = origin, local = false, hideLinkBorders = false): void {
     const annotations = source.node.Annots();
     if (!annotations) return;
     const result = output.node.Annots() ?? this.output.obj([]);
@@ -226,6 +255,7 @@ class SourceCopy {
       const ref = link ? this.output.register(this.copy(annotation)) : this.copy(value);
       const copied = this.output.lookup(ref, PDFDict);
       if (annotation.has(ownerKey)) copied.set(ownerKey, output.ref);
+      if (link && hideLinkBorders) hideLinkBorder(copied, this.output);
       if (link && local) {
         const action = annotation.lookup(name('A'));
         const isGoTo = action instanceof PDFDict && action.lookup(name('S')) === name('GoTo');
@@ -336,7 +366,7 @@ export async function assembleInterleaved(trans: PDFDocument, orig: PDFDocument,
       const translation = translatedPages[index];
       translations.copyPage(translation, target);
       translations.copyAnnotations(translation, target, 'non-links');
-      originals.copyAnnotations(original, target, 'links');
+      originals.copyAnnotations(original, target, 'links', origin, false, true);
     }
   }
   originals.copyNavigation(orig.catalog, output.catalog);
@@ -374,7 +404,7 @@ export async function assembleSideBySide(trans: PDFDocument, orig: PDFDocument, 
     await originals.drawPage(original, page, wide.box, origin);
     await translations.drawPage(translatedPages[index], page, wide.box, offset);
     originals.copyAnnotations(original, page, 'links', origin, true);
-    originals.copyAnnotations(original, page, 'links', offset);
+    originals.copyAnnotations(original, page, 'links', offset, false, true);
   }
   originals.copyNavigation(orig.catalog, output.catalog);
   return output;

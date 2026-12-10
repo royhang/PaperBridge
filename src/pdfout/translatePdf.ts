@@ -19,7 +19,7 @@ import { PDFDict, PDFDocument, PDFRef, StandardFonts, type PDFFont } from 'pdf-l
 import type { Paragraph } from '../pdf/types';
 import { cacheWriter, translateBatch, translateText } from '../services/translate';
 import { getSettings } from '../store/settings';
-import { assembleInterleaved, assembleSideBySide } from './assemble';
+import { assembleInterleaved, assembleSideBySide, hidePageLinkBorders } from './assemble';
 import { PLACEHOLDER_RULE, throwIfAborted, withRetry } from './common';
 import { readPageText, removeShowOps, ruleKey, type Rgb, type RuleOp, type ShowOp } from './engine';
 import { getCjkSubsetter } from './fonts';
@@ -1403,6 +1403,7 @@ function renderInFrame(doc: PDFDocument, targetIndex: number, plan: PagePlan, tr
   }
   out.push('Q');
   page.node.addContentStream(doc.context.register(doc.context.flateStream(out.join('\n') + '\n')));
+  hidePageLinkBorders(page);
   return { changed: true, diag };
 }
 
