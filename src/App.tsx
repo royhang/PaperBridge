@@ -8,10 +8,12 @@ import { resolveIsDark, resolvePdfTheme } from './lib/theme';
 import { importPdfBytes, saveConnectorItem, type ConnectorSavePayload } from './library/service';
 import { initAutoSync } from './services/sync';
 import { useSettings } from './store/settings';
+import { usePdfExport } from './store/pdfExport';
 import { useReader } from './store/reader';
 import { useTabs } from './store/tabs';
 
 const NotesOverview = lazy(() => import('./components/library/NotesOverview').then((m) => ({ default: m.NotesOverview })));
+const PdfExportDialog = lazy(() => import('./components/PdfExportDialog').then((m) => ({ default: m.PdfExportDialog })));
 const Reader = lazy(() => import('./components/Reader').then((m) => ({ default: m.Reader })));
 const SettingsDialog = lazy(() => import('./components/SettingsDialog').then((m) => ({ default: m.SettingsDialog })));
 
@@ -42,6 +44,7 @@ export default function App() {
   const pdfTheme = useSettings((s) => s.pdfTheme);
   const fontSize = useSettings((s) => s.readerFontSize);
   const [settingsOpen, setSettingsOpen] = useState<SettingsSection | null>(null);
+  const exportDialogDocId = usePdfExport((s) => s.dialogDocId);
 
   // Sync URL hash with multi-tab workspace on mount and browser Back/Forward
   useEffect(() => {
@@ -187,6 +190,10 @@ export default function App() {
   useEffect(() => {
     const w = window as unknown as { __pbAndroidBack?: () => boolean };
     w.__pbAndroidBack = () => {
+      if (exportDialogDocId) {
+        usePdfExport.getState().closeDialog();
+        return true;
+      }
       if (settingsOpen) {
         setSettingsOpen(null);
         return true;
@@ -210,7 +217,7 @@ export default function App() {
     return () => {
       delete w.__pbAndroidBack;
     };
-  }, [settingsOpen]);
+  }, [settingsOpen, exportDialogDocId]);
 
   const mountedDocId = active.kind === 'doc' ? active.docId : lastDocId;
   const hideTabBar = active.kind === 'doc' && focusMode;
@@ -242,6 +249,11 @@ export default function App() {
       {settingsOpen && (
         <Suspense fallback={null}>
           <SettingsDialog initial={settingsOpen} onClose={() => setSettingsOpen(null)} />
+        </Suspense>
+      )}
+      {exportDialogDocId && (
+        <Suspense fallback={null}>
+          <PdfExportDialog docId={exportDialogDocId} onClose={() => usePdfExport.getState().closeDialog()} />
         </Suspense>
       )}
     </div>

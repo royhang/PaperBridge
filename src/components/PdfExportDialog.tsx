@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { useState } from 'react';
 import { db } from '../db/db';
 import { useEscape } from '../lib/useEscape';
-import type { PdfMode, PdfTranslateStats } from '../pdfout/translatePdf';
-import { describeError } from '../services/translate';
+import type { PdfMode } from '../pdfout/translatePdf';
 import { download, exportDocPdf } from '../services/export';
+import { describeError } from '../services/translate';
+import { usePdfExport } from '../store/pdfExport';
 import { useReader } from '../store/reader';
 import { Icon } from './Icon';
 
@@ -11,91 +13,80 @@ type Range = 'all' | 'current' | 'custom';
 
 const safeName = (s: string) => s.replace(/[\\/:*?"<>|\n\r]+/g, ' ').trim().slice(0, 80) || 'paper';
 
-export function PdfExportDialog({ onClose }: { onClose: () => void }) {
-  const docId = useReader((s) => s.docId)!;
-  const title = useReader((s) => s.title);
-  const numPages = useReader((s) => s.pdf?.numPages ?? 1);
-  const current = useReader((s) => s.currentPage);
-  const [mode, setMode] = useState<PdfMode>('mono');
+export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: () => void }) {
+  const readerDocId = useReader((s) => s.docId);
+  const readerTitle = useReader((s) => s.title);
+  const readerPdf = useReader((s) => s.pdf);
+  const readerCurrent = useReader((s) => s.currentPage);
+  const doc = useLiveQuery(() => db.docs.get(docId), [docId]);
+
+  const isReaderDoc = readerDocId === docId;
+  const title = (isReaderDoc ? readerTitle : doc?.title) || doc?.title || '未命名文献';
+  const numPages = Math.max(1, (isReaderDoc ? readerPdf?.numPages : undefined) ?? doc?.pageCount ?? 1);
+  const current = Math.min(numPages - 1, Math.max(0, isReaderDoc ? readerCurrent : (doc?.lastPage ?? 0)));
+
+  const job = usePdfExport((s) => s.jobs[docId]);
+  const running = job?.status === 'running';
+
+  const [mode, setMode] = useState<PdfMode>(job?.mode ?? 'mono');
   const [range, setRange] = useState<Range>('all');
-  const [from, setFrom] = useState(1);
-  const [to, setTo] = useState(numPages);
-  const [running, setRunning] = useState(false);
+  const [from, setFrom] = useState(job ? job.from + 1 : 1);
+  const [customTo, setCustomTo] = useState<number | null>(job ? job.to + 1 : null);
   const [downloadingOrig, setDownloadingOrig] = useState(false);
   const [origMsg, setOrigMsg] = useState('');
-  const [msg, setMsg] = useState('');
-  const [frac, setFrac] = useState(0);
-  const [error, setError] = useState('');
-  const [result, setResult] = useState<{ url: string; blob: Blob; stats: PdfTranslateStats; mode: PdfMode } | null>(null);
-  const ctrl = useRef<AbortController | null>(null);
+  const [origError, setOrigError] = useState('');
 
-  useEscape(() => !running && onClose());
-  useEffect(() => () => ctrl.current?.abort(), []);
-  useEffect(() => () => void (result && URL.revokeObjectURL(result.url)), [result]);
+  const to = Math.min(numPages, Math.max(1, customTo ?? numPages));
+
+  useEscape(onClose);
 
   const downloadOriginal = async () => {
     setDownloadingOrig(true);
     setOrigMsg('');
-    setError('');
+    setOrigError('');
     try {
-      const doc = await db.docs.get(docId);
+      const record = doc ?? (await db.docs.get(docId));
       await exportDocPdf(
-        doc ?? { id: docId, title, fileName: `${safeName(title)}.pdf`, hasPdf: true, hash: '' },
+        record ?? { id: docId, title, fileName: `${safeName(title)}.pdf`, hasPdf: true, hash: '' },
         (m) => setOrigMsg(m),
       );
       setOrigMsg('已开始下载原文 PDF');
     } catch (e) {
       setOrigMsg('');
-      setError(describeError(e));
+      setOrigError(describeError(e));
     } finally {
       setDownloadingOrig(false);
     }
   };
 
-  const run = async () => {
-    const [a, b] = range === 'all' ? [0, numPages - 1] : range === 'current' ? [current, current] : [Math.min(from, to) - 1, Math.max(from, to) - 1];
-    const c = new AbortController();
-    ctrl.current = c;
-    setRunning(true);
-    setError('');
-    setResult(null);
-    setFrac(0);
-    try {
-      const blob = await db.blobs.get(docId);
-      if (!blob) throw new Error('找不到 PDF 文件');
-      const { buildTranslatedPdf } = await import('../pdfout/translatePdf');
-      const { bytes, stats } = await buildTranslatedPdf({
-        docId,
-        title,
-        bytes: await blob.blob.arrayBuffer(),
-        mode,
-        from: Math.max(0, a),
-        to: Math.min(numPages - 1, b),
-        signal: c.signal,
-        onProgress: (m, f) => {
-          setMsg(m);
-          if (f !== undefined) setFrac(f);
-        },
-      });
-      const out = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' });
-      setResult({ url: URL.createObjectURL(out), blob: out, stats, mode });
-    } catch (e) {
-      if ((e as Error).name !== 'AbortError') setError(describeError(e));
-      else setMsg('已停止');
-    } finally {
-      setRunning(false);
-    }
+  const start = (autoDownload: boolean) => {
+    setOrigError('');
+    const [a, b] =
+      range === 'all'
+        ? [0, numPages - 1]
+        : range === 'current'
+          ? [current, current]
+          : [Math.min(from, to) - 1, Math.max(from, to) - 1];
+    void usePdfExport.getState().startExport({
+      docId,
+      title,
+      mode,
+      from: Math.max(0, a),
+      to: Math.min(numPages - 1, b),
+      autoDownload,
+    });
   };
 
-  const fileName = `${safeName(title)}-${result?.mode === 'mono' ? 'zh' : result?.mode}.pdf`;
+  const error = origError || job?.error || '';
+  const result = job?.status === 'done' ? job.result : undefined;
 
   return (
-    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && !running && onClose()}>
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="pb-dialog" style={{ width: 'min(520px, 100%)' }} role="dialog" aria-label="下载 / 导出 PDF">
         <div className="dialog-head">
           下载 / 导出 PDF
           <div className="spacer" />
-          <button className="icon-btn" onClick={onClose} title="关闭" disabled={running}>
+          <button className="icon-btn" onClick={onClose} title={running ? '关闭窗口（导出将在后台继续）' : '关闭'}>
             <Icon name="close" />
           </button>
         </div>
@@ -174,7 +165,7 @@ export function PdfExportDialog({ onClose }: { onClose: () => void }) {
                   value={to}
                   disabled={running}
                   onFocus={() => setRange('custom')}
-                  onChange={(e) => setTo(Math.max(1, Math.min(numPages, Number(e.target.value) || 1)))}
+                  onChange={(e) => setCustomTo(Math.max(1, Math.min(numPages, Number(e.target.value) || 1)))}
                   aria-label="结束页"
                 />
               </label>
@@ -182,27 +173,54 @@ export function PdfExportDialog({ onClose }: { onClose: () => void }) {
             {mode === 'mono' && range !== 'all' && <div className="hint">范围外的页面保留原文。</div>}
           </div>
 
-          <div className="row" style={{ marginTop: 4 }}>
+          <div className="row" style={{ marginTop: 4, flexWrap: 'wrap' }}>
             {running ? (
-              <button className="btn" onClick={() => ctrl.current?.abort()}>
-                <Icon name="stop" size={14} /> 停止
-              </button>
-            ) : (
-              <button className="btn primary" onClick={() => void run()}>
-                <Icon name="translate" size={14} /> {result ? '重新生成' : '开始生成'}
-              </button>
-            )}
-            {(running || msg) && !result && (
               <>
-                <div className="progress">
-                  <div style={{ width: `${Math.round(frac * 100)}%` }} />
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    usePdfExport.getState().setAutoDownload(docId, true);
+                    onClose();
+                  }}
+                >
+                  <Icon name="download" size={14} /> {job.autoDownload ? '后台静默继续' : '转入后台并自动下载'}
+                </button>
+                <button className="btn" onClick={() => usePdfExport.getState().cancelExport(docId)}>
+                  <Icon name="stop" size={14} /> 停止
+                </button>
+                <div className="progress" style={{ minWidth: 90 }}>
+                  <div style={{ width: `${Math.round(job.frac * 100)}%` }} />
                 </div>
                 <span className="hint" style={{ whiteSpace: 'nowrap' }}>
-                  {msg}
+                  {job.msg} ({Math.round(job.frac * 100)}%)
                 </span>
+              </>
+            ) : (
+              <>
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    start(true);
+                    onClose();
+                  }}
+                  title="关闭弹窗并在后台导出，完成后自动下载到本地"
+                >
+                  <Icon name="download" size={14} /> 后台静默下载
+                </button>
+                <button className="btn" onClick={() => start(false)}>
+                  <Icon name="translate" size={14} /> {result ? '重新生成并预览' : '生成并预览'}
+                </button>
               </>
             )}
           </div>
+
+          {running && (
+            <div className="hint" style={{ marginTop: 8 }}>
+              {job.autoDownload
+                ? '关闭此窗口不会中断导出，完成后将自动静默下载。'
+                : '关闭此窗口后导出仍会在后台继续；如需完成后自动下载，点击「转入后台并自动下载」。'}
+            </div>
+          )}
 
           {error && (
             <div className="error-box" style={{ marginTop: 12 }}>
@@ -210,18 +228,23 @@ export function PdfExportDialog({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {result && (
+          {result && job && (
             <div style={{ marginTop: 14 }}>
               <div className="hint" style={{ marginBottom: 8 }}>
                 已生成：{result.stats.pages} 页、{result.stats.paragraphs} 段、{result.stats.formulas} 处行内公式，{(result.blob.size / 1048576).toFixed(1)} MB
                 {result.stats.overflow > 0 && `；${result.stats.overflow} 段译文过长已缩小字号`}
                 {result.stats.skippedPages.length > 0 && `；跳过旋转页 ${result.stats.skippedPages.map((p) => p + 1).join('、')}`}
               </div>
+              {job.autoDownload && (
+                <div className="hint" style={{ marginBottom: 8 }}>
+                  已自动触发下载；若浏览器未自动保存，可点击下方按钮手动下载或预览。
+                </div>
+              )}
               <div className="row">
                 <a className="btn" style={{ textDecoration: 'none' }} href={result.url} target="_blank" rel="noreferrer">
                   <Icon name="book" size={14} /> 预览
                 </a>
-                <button className="btn primary" onClick={() => download(fileName, result.blob)}>
+                <button className="btn primary" onClick={() => download(job.fileName, result.blob, 'application/pdf')}>
                   <Icon name="download" size={14} /> 下载
                 </button>
               </div>

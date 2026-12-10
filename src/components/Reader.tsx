@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { db, uid, type HighlightColor } from '../db/db';
 import { inkStrokeLayer } from '../lib/ink';
 import { isTouchTabletOrMobile } from '../lib/perf';
@@ -6,14 +6,13 @@ import { nextPdfTheme, resolvePdfTheme, useResolvedDark } from '../lib/theme';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
 import { invalidateTranslations, pauseFullText, resumeFullText, runFullText, stopFullText } from '../services/fulltext';
 import { ensurePdfBlobDownloaded } from '../services/sync';
+import { usePdfExport } from '../store/pdfExport';
 import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { getReaderSnapshot, getWarmPdf, saveReaderSnapshot, setWarmPdf, useTabs } from '../store/tabs';
 import { Icon } from './Icon';
 import { PdfView } from './PdfView';
 import { SidePanel } from './SidePanel';
-
-const PdfExportDialog = lazy(() => import('./PdfExportDialog').then((m) => ({ default: m.PdfExportDialog })));
 
 export function Reader({ docId, active = true }: { docId: string; active?: boolean }) {
   const [error, setError] = useState('');
@@ -199,6 +198,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
 }
 
 function Toolbar({ active }: { active: boolean }) {
+  const docId = useReader((s) => s.docId);
   const title = useReader((s) => s.title);
   const pdf = useReader((s) => s.pdf);
   const scale = useReader((s) => s.scale);
@@ -222,7 +222,7 @@ function Toolbar({ active }: { active: boolean }) {
   const running = useReader((s) => s.fullTextRunning);
   const paused = useReader((s) => s.fullTextPaused);
   const [pageInput, setPageInput] = useState('');
-  const [exporting, setExporting] = useState(false);
+  const exportJob = usePdfExport((s) => (docId ? s.jobs[docId] : undefined));
   const n = pdf?.numPages ?? 0;
 
   const go = (p: number) => scrollTo(Math.max(0, Math.min(n - 1, p)));
@@ -406,14 +406,18 @@ function Toolbar({ active }: { active: boolean }) {
       >
         <Icon name={focusMode ? 'minimize' : 'maximize'} size={15} />
       </button>
-      <button className="icon-btn" title="下载 / 导出 PDF（原文或译文）" disabled={!pdf} onClick={() => setExporting(true)}>
-        <Icon name="download" size={16} />
+      <button
+        className={`icon-btn${exportJob?.status === 'running' ? ' active' : ''}`}
+        title={
+          exportJob?.status === 'running'
+            ? `后台导出 PDF 中（${Math.round(exportJob.frac * 100)}%）— 点击查看`
+            : '下载 / 导出 PDF（原文或译文）'
+        }
+        disabled={!pdf}
+        onClick={() => docId && usePdfExport.getState().openDialog(docId)}
+      >
+        {exportJob?.status === 'running' ? <span className="spinner" /> : <Icon name="download" size={16} />}
       </button>
-      {exporting && (
-        <Suspense fallback={null}>
-          <PdfExportDialog onClose={() => setExporting(false)} />
-        </Suspense>
-      )}
       <button className={`icon-btn${sideOpen ? ' active' : ''}`} title="右侧工具栏" onClick={toggleSide}>
         <Icon name="sidebar" size={16} />
       </button>

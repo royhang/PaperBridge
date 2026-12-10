@@ -2178,6 +2178,11 @@ a {
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
+.sync-pill.busy {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
 .update-pill {
   display: inline-flex;
   align-items: center;

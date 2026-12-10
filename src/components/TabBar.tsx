@@ -8,6 +8,7 @@ import { usePwaInstall } from '../lib/pwa';
 import { toggleAppTheme, useResolvedDark, useSystemDark } from '../lib/theme';
 import { syncNow } from '../services/sync';
 import { checkForUpdates, type UpdateInfo } from '../services/update';
+import { usePdfExport } from '../store/pdfExport';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { useSync } from '../store/sync';
@@ -50,6 +51,7 @@ export function TabBar() {
   const lastSyncAt = useSync((s) => s.lastSyncAt);
   const webUpdateReady = usePwaInstall((s) => s.webUpdateReady);
   const applyWebUpdate = usePwaInstall((s) => s.applyWebUpdate);
+  const exportJobs = usePdfExport((s) => s.jobs);
 
   const stripRef = useRef<HTMLDivElement>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -71,6 +73,17 @@ export function TabBar() {
     }
     return m;
   }, [watched]);
+
+  const exportBanner = useMemo(() => {
+    const visible = Object.values(exportJobs).filter((j) => j.bannerVisible);
+    if (!visible.length) return null;
+    const running = visible.filter((j) => j.status === 'running').sort((a, b) => b.startedAt - a.startedAt);
+    if (running.length) return { primary: running[0], runningCount: running.length };
+    const errored = visible.filter((j) => j.status === 'error').sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+    if (errored.length) return { primary: errored[0], runningCount: 0 };
+    const done = visible.filter((j) => j.status === 'done').sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+    return done.length ? { primary: done[0], runningCount: 0 } : null;
+  }, [exportJobs]);
 
   // Automatically close tabs whose document was deleted or moved to trash (locally or via cloud sync)
   useEffect(() => {
@@ -254,6 +267,48 @@ export function TabBar() {
           >
             新版本 v{updateInfo.latest}
           </a>
+        )}
+        {exportBanner && (
+          <button
+            className={`sync-pill ${
+              exportBanner.primary.status === 'running'
+                ? 'busy'
+                : exportBanner.primary.status === 'error'
+                  ? 'err'
+                  : 'on'
+            }`}
+            title={
+              exportBanner.primary.status === 'running'
+                ? `正在后台导出「${exportBanner.primary.title}」：${exportBanner.primary.msg}（点击查看详情）`
+                : exportBanner.primary.status === 'error'
+                  ? `导出失败（${exportBanner.primary.title}）：${exportBanner.primary.error}（点击查看，右键关闭）`
+                  : `${exportBanner.primary.autoDownload ? '已自动下载' : '已生成'}「${exportBanner.primary.fileName}」（点击预览/下载，右键关闭）`
+            }
+            onClick={() => usePdfExport.getState().openDialog(exportBanner.primary.docId)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (exportBanner.primary.status !== 'running') {
+                usePdfExport.getState().hideBanner(exportBanner.primary.docId);
+              }
+            }}
+          >
+            {exportBanner.primary.status === 'running' ? (
+              <span className="spinner wtab-spin" />
+            ) : (
+              <Icon name="download" size={13} />
+            )}
+            <span className="hide-sm">
+              {exportBanner.primary.status === 'running'
+                ? exportBanner.runningCount > 1
+                  ? `导出 PDF (${exportBanner.runningCount})`
+                  : `导出 ${Math.round(exportBanner.primary.frac * 100)}%`
+                : exportBanner.primary.status === 'error'
+                  ? '导出失败'
+                  : exportBanner.primary.autoDownload
+                    ? '已自动下载'
+                    : 'PDF 已就绪'}
+            </span>
+          </button>
         )}
         <button
           className={`sync-pill${syncStatus === 'error' ? ' err' : syncToken ? ' on' : ''}`}
