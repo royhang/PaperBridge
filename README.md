@@ -14,7 +14,7 @@
 [![Docker](https://img.shields.io/badge/Docker-一键自托管-0ea5e9?logo=docker&logoColor=white)](#docker-一键自托管推荐)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-[在线体验](https://royhang.github.io/PaperBridge/) · [客户端 / APK / 插件下载](https://github.com/royhang/PaperBridge/releases/latest) · [界面预览](#界面预览) · [Docker 自托管](#docker-一键自托管推荐) · [本地开发](#本地开发与测试)
+[使用指南](docs/USER_GUIDE.md) · [在线体验](https://royhang.github.io/PaperBridge/) · [客户端 / APK / 插件下载](https://github.com/royhang/PaperBridge/releases/latest) · [界面预览](#界面预览) · [Docker 自托管](#docker-一键自托管推荐) · [本地开发](#本地开发与测试)
 
 </div>
 
@@ -47,7 +47,7 @@
 ### 1. 保版式双栏全文翻译
 - **自研 TypeScript PDF 版面引擎**：原位重排译文，保留原论文公式（含分数线、根号）、图表、页眉页脚与参考文献结构。
 - **双栏论文专项优化**：精准处理 IEEE / ACM 双栏栏缝、`\IEEEPARstart` 首字下沉、跨栏标题与作者信息，避免跨栏粘连或漏译。
-- **稳定防漏译与导出**：内置并发限流保护（1–3 路可调）、漏句/丢公式自动重试、全文术语自动提取，支持导出「仅译文 / 左右对照 / 双语交替」PDF。
+- **稳定防漏译与导出**：内置并发限流保护（1–3 路可调）、漏句/丢公式自动重试、全文术语自动提取；支持导出「仅译文 / 左右对照 / 双语交替」PDF（**支持后台静默下载**，并自动去除错位彩色链接框），以及单篇/批量 ZIP 下载原文 PDF。
 
 ### 2. 舒适阅读体验与原/译双层批注
 - **四档护眼纸色**：阅读器工具栏一键切换 **白底 / 羊皮纸 / 柔光 / 暗夜**，配合全局浅色 / 深色主题联动与「沉浸阅读」全屏模式。
@@ -55,14 +55,14 @@
 - **跨平台手写批注**：原文页与译文页各自拥有独立手写图层，支持 **Apple Pencil / 三星 S-Pen / 华为 M-Pencil / 小米灵感触控笔** 压感、防手掌误触与橡皮擦除。
 
 ### 3. 类 Zotero 文献库与学术一键入库
-- **高效整理**：无限级嵌套分类树（支持目录搜索、一键折叠、删除分类时可选保留或移出文献）、**拖入/上传整个文件夹自动仅导入 PDF 并还原目录层级**、右键行内快捷重命名、多条件状态筛选、彩色标签、重复条目检测与回收站。
+- **高效整理**：无限级嵌套分类树（支持目录搜索、一键折叠、删除分类时可选保留或移出文献）、**拖入/上传整个文件夹自动仅导入 PDF 并还原目录层级**、同课讲义/分章**导入自动防撞名兜底**、右键行内快捷重命名、多条件状态筛选、彩色标签、重复条目检测、单篇/批量 ZIP 下载原文与回收站。
 - **浏览器抓取插件（PaperBridge Connector）**：在 **知网（CNKI）、arXiv、IEEE、Nature、ScienceDirect** 等页面一键选分类、打标签入库，支持桌面端本地直连与云服务器直连。
 - **完整引用与题录**：支持 DOI / arXiv 自动补全、知网 GB/T 7714 / NoteExpress / EndNote / RIS 批量解析，一键复制 APA / GB/T 7714 引用与导出 BibTeX。
 
 ### 4. 全端加密云同步与省钱 AI 精读
 - **毫秒级增量同步**：零依赖自托管同步服务（`sync/server.mjs`），增量 Delta + 双向 Gzip 传输，笔记与手写 ~100ms 同步；PDF 按 SHA-256 去重后台传输并按需优先下载，内置**孤儿 PDF 文件自动垃圾回收**防止服务器磁盘膨胀。
 - **端到端加密配置**：所有 API Key 在离开设备前使用 **PBKDF2 + AES-256-GCM** 本地加密，服务端永不保存明文密钥。
-- **智能 AI 论文问答**：默认「附带全文上下文」并充分命中 Prompt Cache（Claude 自动加 `cache_control`）；面对 **100 页以上学位论文/教材**自动切换本地 **BM25 智能页检索**，也可一键切换「仅当前引用」节省 Token。
+- **智能 AI 论文问答**：支持 **「原文 + 领域拓展（默认）」与「严格仅原文」模式一键切换**；默认「附带全文上下文」并充分命中 Prompt Cache（Claude 自动加 `cache_control`）；面对 **100 页以上学位论文/教材**自动切换本地 **BM25 智能页检索**，也可一键切换「仅当前引用」节省 Token。
 
 ---
 
@@ -99,17 +99,22 @@
 
 ## 全端获取与使用
 
+> 完整图文功能说明、模型配置、快捷键与常见问题请查阅 👉 **[《PaperBridge 完整使用指南》](docs/USER_GUIDE.md)**。
+
 | 平台 | 获取方式 | 核心特点 |
 | --- | --- | --- |
 | **Web 网页版** | [在线体验](https://royhang.github.io/PaperBridge/) 或自托管 | 零安装打开即用，数据存本地 IndexedDB |
-| **Windows 桌面版** | [Releases 下载 `win-x64.zip`](https://github.com/royhang/PaperBridge/releases/latest) | 免安装解压即用，内置跨域代理与局域网共享 |
+| **Windows 桌面版** | [Releases 下载 `Setup .exe` 或 `win-x64.zip`](https://github.com/royhang/PaperBridge/releases/latest) | 安装版与免安装便携版可选，内置跨域代理与局域网共享 |
+| **macOS 桌面版** | [Releases 下载 `mac-arm64.dmg` / `mac-x64.dmg`](https://github.com/royhang/PaperBridge/releases/latest) | 支持 Apple Silicon (M 系列) 与 Intel，内置跨域代理与局域网共享 |
 | **Android 平板 / 手机** | [Releases 下载 `android.apk`](https://github.com/royhang/PaperBridge/releases/latest) | 原生直装，内置本地代理，支持 S-Pen / M-Pencil / 小米笔 |
 | **iPadOS** | Safari 打开 HTTPS / 局域网地址 → 添加到主屏幕 | 全屏 PWA，支持 Apple Pencil 原生防误触与 120Hz 缩放 |
 | **浏览器插件** | [Releases 下载 `Connector.zip`](https://github.com/royhang/PaperBridge/releases/latest) | 知网 / arXiv / IEEE / Nature 一键入库 |
 | **Docker 私有云** | `docker compose up -d` | 单端口整合 Web + 跨域代理 + 加密云同步 |
 
-### Windows 免安装版（含免 Docker 局域网直连平板）
-1. 在 [Releases](https://github.com/royhang/PaperBridge/releases/latest) 下载 `PaperBridge-<版本>-win-x64.zip`，解压后运行 `PaperBridge.exe`。
+### Windows / macOS 桌面客户端（含免 Docker 局域网直连平板）
+1. 在 [Releases](https://github.com/royhang/PaperBridge/releases/latest) 下载对应安装包：
+   - **Windows**：安装版 `PaperBridge-Setup-<版本>-x64.exe` 或免安装便携版 `PaperBridge-<版本>-win-x64.zip`（解压后运行 `PaperBridge.exe`）。
+   - **macOS**：M 系列芯片下载 `PaperBridge-<版本>-mac-arm64.dmg`，Intel 芯片下载 `PaperBridge-<版本>-mac-x64.dmg`（无签名包首次打开若遇拦截提示，在终端运行 `xattr -cr /Applications/PaperBridge.app` 即可）。
 2. 内置跨域代理与中文字体，支持 `127.0.0.1:23129` 与浏览器插件本地联动。
 3. **无服务器同步到 iPad / 安卓平板**：在「设置 → 云同步」一键开启 **「局域网共享」**（默认端口 `8787`），同一 Wi-Fi 下平板打开显示的 `http://192.168.x.x:8787` 即可满速同步并复用电脑代理。
 
@@ -166,6 +171,7 @@ pnpm build        # 构建生产静态站点到 dist/
 pnpm proxy        # 单独启动跨域代理 (127.0.0.1:8787)
 pnpm sync         # 单独启动云同步服务 (127.0.0.1:8788)
 pnpm desktop:win  # 打包 Windows 便携版 → desktop/release/
+pnpm desktop:mac  # 打包 macOS arm64 & x64 DMG → desktop/release/
 
 pnpm lint         # oxlint 静态检查
 pnpm test         # 全量前端与版面引擎单元测试
