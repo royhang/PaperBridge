@@ -2,7 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { isTranslatable } from '../../pdf/paragraphs';
 import type { Paragraph } from '../../pdf/types';
 import { exportBilingual } from '../../services/export';
-import { hydratePageFromCache, pauseFullText, resumeFullText, retryParagraph, runFullText, stopFullText } from '../../services/fulltext';
+import {
+  getRawParagraphTranslation,
+  hydratePageFromCache,
+  pauseFullText,
+  resumeFullText,
+  retranslatePage,
+  retryParagraph,
+  runFullText,
+  setManualParagraphTranslation,
+  stopFullText,
+  unlockParagraphTranslation,
+} from '../../services/fulltext';
 import { useReader } from '../../store/reader';
 import { Icon } from '../Icon';
 import { LangBar } from './TranslatePanel';
@@ -17,6 +28,7 @@ export function ParallelPanel() {
   const paraStates = useReader((s) => s.paraStates);
   const [follow, setFollow] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [retransPageBusy, setRetransPageBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const n = pdf?.numPages ?? 0;
 
@@ -61,6 +73,21 @@ export function ParallelPanel() {
         )}
         <button className="btn sm" disabled={running} onClick={() => void runFullText({ from: currentPage, to: currentPage })}>
           仅本页
+        </button>
+        <button
+          className="btn sm"
+          disabled={running || retransPageBusy}
+          title="使用当前模型与术语重新翻译当前页（跳过已锁定的手动译文）"
+          onClick={async () => {
+            setRetransPageBusy(true);
+            try {
+              await retranslatePage(currentPage);
+            } finally {
+              setRetransPageBusy(false);
+            }
+          }}
+        >
+          {retransPageBusy ? '重译中…' : '重译本页'}
         </button>
         {total > 0 && (
           <>
@@ -155,6 +182,16 @@ function ParaItem({ p }: { p: Paragraph }) {
   const focused = useReader((s) => s.focusParagraph?.id === p.id);
   const setFocus = useReader((s) => s.setFocusParagraph);
   const scrollTo = useReader((s) => s.scrollTo);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const openEditor = async () => {
+    const raw = await getRawParagraphTranslation(p.pageIndex, p.id);
+    setDraft(raw || st?.translation || '');
+    setEditing(true);
+  };
+
   return (
     <div
       className={`para-item${focused ? ' focus' : ''}${p.kind === 'heading' ? ' heading' : ''}`}
@@ -163,7 +200,74 @@ function ParaItem({ p }: { p: Paragraph }) {
       onClick={() => scrollTo(p.pageIndex, p.bbox.y)}
     >
       <div className="src">{p.text}</div>
-      {st?.status === 'done' && <div className="dst">{st.translation}</div>}
+      {st?.status === 'done' && !editing && <div className="dst">{st.translation}</div>}
+      {st?.status === 'done' && !editing && (
+        <div
+          className="row"
+          style={{ marginTop: 4, gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {st.manual && (
+            <span className="badge" style={{ color: 'var(--accent)' }} title="手动编辑并锁定，批量重译时不会被覆盖">
+              已锁定
+            </span>
+          )}
+          {!st.manual && st.staleReason === 'glossary' && (
+            <span className="badge" style={{ color: 'var(--warning, #d97706)' }} title="术语表在翻译后发生过修改">
+              术语过期
+            </span>
+          )}
+          {!st.manual && st.staleReason === 'model' && (
+            <span className="badge" title="由其他翻译模型或服务生成">
+              旧模型
+            </span>
+          )}
+          <div className="spacer" />
+          <button className="btn ghost sm" onClick={() => void openEditor()} title="手动修改并锁定此段译文">
+            编辑
+          </button>
+          {st.manual ? (
+            <button className="btn ghost sm" onClick={() => void unlockParagraphTranslation(p)} title="解锁并恢复自动缓存">
+              解锁
+            </button>
+          ) : (
+            <button className="btn ghost sm" onClick={() => void retryParagraph(p, { bypassCache: true })} title="使用当前配置重新翻译此段">
+              重译
+            </button>
+          )}
+        </div>
+      )}
+      {editing && (
+        <div style={{ marginTop: 6 }} onClick={(e) => e.stopPropagation()}>
+          <textarea
+            className="textarea"
+            rows={3}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="输入修改后的译文（保留 {v0} 等公式占位符）…"
+          />
+          <div className="row" style={{ marginTop: 6, gap: 6 }}>
+            <button
+              className="btn sm primary"
+              disabled={saving || !draft.trim()}
+              onClick={async () => {
+                setSaving(true);
+                try {
+                  await setManualParagraphTranslation(p, draft);
+                  setEditing(false);
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              {saving ? '保存中…' : '保存并锁定'}
+            </button>
+            <button className="btn sm ghost" onClick={() => setEditing(false)}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
       {(st?.status === 'running' || st?.status === 'pending') && (
         <div className="status">
           {st.status === 'running' ? <span className="spinner" /> : null}
@@ -177,7 +281,7 @@ function ParaItem({ p }: { p: Paragraph }) {
             className="btn sm"
             onClick={(e) => {
               e.stopPropagation();
-              void retryParagraph(p);
+              void retryParagraph(p, { bypassCache: true });
             }}
           >
             重试

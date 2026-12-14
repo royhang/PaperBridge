@@ -54,6 +54,8 @@ export interface ParaState {
   status: ParaStatus;
   translation?: string;
   error?: string;
+  manual?: boolean;
+  staleReason?: 'glossary' | 'model';
 }
 
 interface ReaderStore {

@@ -99,6 +99,8 @@ export interface TranslateOpts {
   bulk?: boolean;
   /** Bulk request a page is waiting for (a repair retry): takes the next free slot ahead of queued batches. */
   urgent?: boolean;
+  /** Allow bypassing even manually locked translations (default false: locked manual edits are preserved). */
+  overrideManual?: boolean;
   /** translateBatch: called with (index, text) for each segment as soon as the model has finished it (not cached yet). */
   onSegment?: (index: number, text: string) => void;
 }
@@ -149,6 +151,31 @@ function buildSystemPrompt(snap: Snapshot, text: string): string {
   });
 }
 
+/** Short fingerprint of the relevant glossary subset for staleness checks. */
+export async function glossaryFingerprint(glossary: GlossaryEntry[], text: string): Promise<string> {
+  const pairs = relevantGlossary(glossary, text)
+    .map((e) => [e.source.toLowerCase(), e.target])
+    .sort();
+  if (!pairs.length) return '';
+  return (await sha256Hex(JSON.stringify(pairs))).slice(0, 16);
+}
+
+/** Stable key for a manually edited & locked translation of a paragraph in a document & target language. */
+export async function manualCacheKey(docId: string, to: LangCode, text: string): Promise<string> {
+  return `manual:${await sha256Hex(JSON.stringify([docId, to, text]))}`;
+}
+
+export type CacheMatchKind = 'manual' | 'exact' | 'stale-glossary' | 'stale-model' | 'legacy' | 'miss';
+
+export interface CachedTranslationEntry {
+  result: string;
+  kind: CacheMatchKind;
+  manual: boolean;
+  model?: string;
+  targetLang?: string;
+  recordKey?: string;
+}
+
 /** Cache key = hash of every input that materially changes the output for this text. */
 export function cacheKey(snap: Snapshot, text: string): Promise<string> {
   const { cfg } = snap;
@@ -176,9 +203,74 @@ export function cacheKey(snap: Snapshot, text: string): Promise<string> {
   );
 }
 
-async function writeCache(key: string, source: string, result: string, docId?: string) {
+async function recordMeta(snap: Snapshot, text: string) {
+  const llm = isLLMKind(snap.cfg);
+  return {
+    sourceLang: snap.from,
+    targetLang: snap.to,
+    providerKind: snap.cfg.kind,
+    model: snap.cfg.model ?? '',
+    glossaryHash: llm ? await glossaryFingerprint(snap.glossary, text) : '',
+  };
+}
+
+async function writeCache(
+  key: string,
+  source: string,
+  result: string,
+  docId?: string,
+  meta?: Awaited<ReturnType<typeof recordMeta>>,
+) {
   if (!result.trim()) return;
-  await db.translations.put({ key, source, result, docId, createdAt: Date.now() });
+  const now = Date.now();
+  await db.translations.put({
+    key,
+    source,
+    result,
+    docId,
+    createdAt: now,
+    updatedAt: now,
+    ...meta,
+  });
+}
+
+/** Save a user-edited translation and lock it against machine re-translation overwrites. */
+export async function saveManualTranslation(
+  docId: string,
+  source: string,
+  result: string,
+  targetLangOverride?: LangCode,
+) {
+  const to = targetLangOverride ?? getSettings().targetLang;
+  const key = await manualCacheKey(docId, to, source);
+  const existing = await db.translations.get(key);
+  const now = Date.now();
+  const rec = {
+    key,
+    docId,
+    source,
+    result: result.trim(),
+    targetLang: to,
+    manual: true,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+  await db.translations.put(rec);
+  return rec;
+}
+
+/** Unlock a previously locked manual translation (tombstone-safe across cloud sync). */
+export async function unlockManualTranslation(docId: string, source: string, targetLangOverride?: LangCode): Promise<void> {
+  const to = targetLangOverride ?? getSettings().targetLang;
+  const key = await manualCacheKey(docId, to, source);
+  const existing = await db.translations.get(key);
+  if (!existing) return;
+  await db.translations.put({
+    ...existing,
+    result: '',
+    manual: false,
+    updatedAt: Date.now(),
+  });
 }
 
 function abortIfNeeded(signal?: AbortSignal) {
@@ -204,6 +296,13 @@ export async function translateText(
 ): Promise<string> {
   const snap = await snapshot(opts);
   const { cfg, provider } = snap;
+  if (opts.docId && !opts.overrideManual) {
+    const manualRow = await db.translations.get(await manualCacheKey(opts.docId, snap.to, text));
+    if (manualRow?.manual && manualRow.result.trim()) {
+      opts.onDelta?.(manualRow.result);
+      return manualRow.result;
+    }
+  }
   const key = await cacheKey(snap, text);
   if (!opts.bypassCache) {
     const hit = (await db.translations.get(key))?.result;
@@ -236,7 +335,7 @@ export async function translateText(
       });
     });
   }
-  if (opts.cacheWrite !== false) await writeCache(key, text, out, opts.docId);
+  if (opts.cacheWrite !== false) await writeCache(key, text, out, opts.docId, await recordMeta(snap, text));
   return out;
 }
 
@@ -246,8 +345,10 @@ export async function translateText(
  * cannot file the result under the new settings).
  */
 export async function cacheWriter(text: string, opts: TranslateOpts): Promise<(result: string) => Promise<void>> {
-  const key = await cacheKey(await snapshot(opts), text);
-  return (result) => writeCache(key, text, result, opts.docId);
+  const snap = await snapshot(opts);
+  const key = await cacheKey(snap, text);
+  const meta = await recordMeta(snap, text);
+  return (result) => writeCache(key, text, result, opts.docId, meta);
 }
 
 // ---------------------------------------------------------------- batches (full-text mode)
@@ -399,8 +500,18 @@ export async function translateBatch(
   const snap = await snapshot(opts);
   const { provider } = snap;
   const keys = await Promise.all(texts.map((t) => cacheKey(snap, t)));
+  const results = texts.map(() => '');
+  if (opts.docId && !opts.overrideManual) {
+    const manualKeys = await Promise.all(texts.map((t) => manualCacheKey(opts.docId!, snap.to, t)));
+    const manualRows = await db.translations.bulkGet(manualKeys);
+    manualRows.forEach((m, i) => {
+      if (m?.manual && m.result.trim()) results[i] = m.result;
+    });
+  }
   const cached = opts.bypassCache ? keys.map(() => undefined) : await db.translations.bulkGet(keys);
-  const results: string[] = cached.map((c) => c?.result ?? '');
+  cached.forEach((c, i) => {
+    if (!results[i] && c?.result) results[i] = c.result;
+  });
   const todo = texts.map((_, i) => i).filter((i) => !results[i]);
   if (!todo.length) return results;
   abortIfNeeded(opts.signal);
@@ -446,7 +557,8 @@ export async function translateBatch(
     const idx = todo[j];
     results[idx] = translated[j];
     if (opts.cacheWrite !== false && results[idx].trim()) {
-      records.push({ key: keys[idx], source: texts[idx], result: results[idx], docId: opts.docId, createdAt: now });
+      const meta = await recordMeta(snap, texts[idx]);
+      records.push({ key: keys[idx], source: texts[idx], result: results[idx], docId: opts.docId, createdAt: now, updatedAt: now, ...meta });
     }
   }
   if (records.length) await db.translations.bulkPut(records);
@@ -476,39 +588,102 @@ export function describeError(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Cache-only lookup (no network). Returns '' for misses. Safe to call without a configured provider. */
-export async function getCachedTranslations(texts: string[], opts: Pick<TranslateOpts, 'docId' | 'docTitle' | 'extraRule'>): Promise<string[]> {
+/** Cache-only lookup with provenance classification (manual / exact / stale-glossary / stale-model / legacy / miss). */
+export async function getCachedTranslationsDetailed(
+  texts: string[],
+  opts: Pick<TranslateOpts, 'docId' | 'docTitle' | 'extraRule'> & { allowStale?: boolean },
+): Promise<CachedTranslationEntry[]> {
   if (!texts.length) return [];
-  const results = texts.map(() => '');
-  const cfg = getProviderConfig(getSettings().translateProviderId);
+  const entries: CachedTranslationEntry[] = texts.map(() => ({ result: '', kind: 'miss', manual: false }));
+  const s = getSettings();
+  const currentTo = s.targetLang;
+  const cfg = getProviderConfig(s.translateProviderId);
+  const glossary = await loadGlossary(opts.docId);
+
+  // 1. User-locked manual translations always take top precedence for the current target language.
+  if (opts.docId) {
+    const manualKeys = await Promise.all(texts.map((t) => manualCacheKey(opts.docId!, currentTo, t)));
+    const manualRows = await db.translations.bulkGet(manualKeys);
+    manualRows.forEach((row, i) => {
+      if (row?.manual && row.result.trim()) {
+        entries[i] = {
+          result: row.result,
+          kind: 'manual',
+          manual: true,
+          targetLang: row.targetLang ?? currentTo,
+          recordKey: row.key,
+        };
+      }
+    });
+  }
+
+  // 2. Exact cache hits under the active provider, model, target language, prompt & glossary.
   if (cfg) {
     const snap = await snapshot(opts, cfg);
     const keys = await Promise.all(texts.map((t) => cacheKey(snap, t)));
     const rows = await db.translations.bulkGet(keys);
     rows.forEach((r, i) => {
-      if (r?.result) results[i] = r.result;
+      if (entries[i].kind === 'miss' && r?.result) {
+        entries[i] = {
+          result: r.result,
+          kind: 'exact',
+          manual: false,
+          model: r.model ?? cfg.model,
+          targetLang: r.targetLang ?? snap.to,
+          recordKey: r.key,
+        };
+      }
     });
   }
-  // Fallback by (docId, source): ensures already-translated papers display their cached translation immediately
-  // even after switching models/devices, updating glossary, or before configuring an API key on a new device.
-  if (opts.docId && results.some((r) => !r)) {
+
+  // 3. Language-isolated fallback by (docId, source) so papers remain readable offline or across model/glossary updates,
+  //    while flagging stale-glossary / stale-model provenance and NEVER cross-contaminating different target languages.
+  if (opts.docId && opts.allowStale !== false && entries.some((e) => e.kind === 'miss')) {
     const docRows = await db.translations.where('docId').equals(opts.docId).toArray();
     if (docRows.length) {
-      const bySource = new Map<string, { result: string; createdAt: number }>();
+      const bySource = new Map<string, (typeof docRows)[number]>();
       for (const row of docRows) {
-        if (!row.source || !row.result) continue;
+        if (!row.source || !row.result?.trim() || row.manual) continue;
+        if (row.targetLang && row.targetLang !== currentTo) continue;
         const prev = bySource.get(row.source);
-        if (!prev || row.createdAt > prev.createdAt) {
-          bySource.set(row.source, { result: row.result, createdAt: row.createdAt });
+        const rowTs = row.updatedAt ?? row.createdAt ?? 0;
+        const prevTs = prev ? (prev.updatedAt ?? prev.createdAt ?? 0) : -1;
+        if (!prev || rowTs > prevTs) {
+          bySource.set(row.source, row);
         }
       }
-      texts.forEach((t, i) => {
-        if (!results[i]) {
-          const hit = bySource.get(t);
-          if (hit) results[i] = hit.result;
+      const llm = cfg ? isLLMKind(cfg) : false;
+      for (let i = 0; i < texts.length; i++) {
+        if (entries[i].kind !== 'miss') continue;
+        const hit = bySource.get(texts[i]);
+        if (!hit) continue;
+        let kind: CacheMatchKind = 'legacy';
+        if (cfg) {
+          const expectedGlossaryHash = llm ? await glossaryFingerprint(glossary, texts[i]) : '';
+          if (llm && hit.glossaryHash !== undefined && hit.glossaryHash !== expectedGlossaryHash) {
+            kind = 'stale-glossary';
+          } else if ((hit.model && hit.model !== (cfg.model ?? '')) || (hit.providerKind && hit.providerKind !== cfg.kind)) {
+            kind = 'stale-model';
+          } else if (hit.targetLang) {
+            kind = 'exact';
+          }
         }
-      });
+        entries[i] = {
+          result: hit.result,
+          kind,
+          manual: false,
+          model: hit.model,
+          targetLang: hit.targetLang,
+          recordKey: hit.key,
+        };
+      }
     }
   }
-  return results;
+  return entries;
+}
+
+/** Cache-only lookup (no network). Returns '' for misses. Safe to call without a configured provider. */
+export async function getCachedTranslations(texts: string[], opts: Pick<TranslateOpts, 'docId' | 'docTitle' | 'extraRule'>): Promise<string[]> {
+  const detailed = await getCachedTranslationsDetailed(texts, opts);
+  return detailed.map((d) => d.result);
 }

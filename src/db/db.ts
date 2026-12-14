@@ -64,6 +64,12 @@ export interface TranslationRecord {
   result: string;
   createdAt: number;
   updatedAt?: number;
+  sourceLang?: string;
+  targetLang?: string;
+  providerKind?: string;
+  model?: string;
+  glossaryHash?: string;
+  manual?: boolean;
 }
 
 export interface ParagraphCache {

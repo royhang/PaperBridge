@@ -13,6 +13,7 @@ vi.mock('../translate', async (importOriginal) => {
   return {
     ...actual,
     getCachedTranslations: vi.fn(async (texts: string[]) => texts.map(() => '')),
+    getCachedTranslationsDetailed: vi.fn(async (texts: string[]) => texts.map(() => ({ result: '', kind: 'miss' as const, manual: false }))),
     translateBatch: vi.fn(async (texts: string[]) => {
       translateCalls.push(texts);
       if (translateCalls.length === 1) onFirstBatch?.();

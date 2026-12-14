@@ -16,7 +16,14 @@ import type { PageDiag, PageItem, PagePlan } from '../pdfout/translatePdf';
 import { getSettings } from '../store/settings';
 import { useReader, type ParaState } from '../store/reader';
 import { registerFullTextEvictor } from '../store/tabs';
-import { describeError, getCachedTranslations, translateBatch } from './translate';
+import {
+  describeError,
+  getCachedTranslations,
+  getCachedTranslationsDetailed,
+  saveManualTranslation,
+  translateBatch,
+  unlockManualTranslation,
+} from './translate';
 
 type Pipeline = typeof import('../pdfout/translatePdf');
 
@@ -36,6 +43,8 @@ interface Session {
   abort: AbortController;
   /** raw translations per page, aligned with plan.items ('' = not translated yet) */
   raw: Map<number, string[]>;
+  /** per-item manual lock / staleness provenance aligned with plan.items */
+  meta: Map<number, Array<{ manual?: boolean; staleReason?: 'glossary' | 'model' }>>;
   rendering: Map<number, Promise<void>>;
   /** per-block diagnostics of the last render of each page */
   diags: Map<number, PageDiag>;
@@ -99,6 +108,7 @@ function getSession(): Session | null {
     gen: new Map(),
     abort: new AbortController(),
     raw: new Map(),
+    meta: new Map(),
     rendering: new Map(),
     diags: new Map(),
   };
@@ -185,6 +195,15 @@ function rawFor(sess: Session, plan: PagePlan): string[] {
   return raw;
 }
 
+function metaFor(sess: Session, plan: PagePlan): Array<{ manual?: boolean; staleReason?: 'glossary' | 'model' }> {
+  let meta = sess.meta.get(plan.pageIndex);
+  if (!meta || meta.length !== plan.items.length) {
+    meta = plan.items.map(() => ({}));
+    sess.meta.set(plan.pageIndex, meta);
+  }
+  return meta;
+}
+
 const paraIds = (item: PageItem) => [item.para.id, ...(item.cont ? [item.cont.para.id] : [])];
 
 /** The previous page's item that carries this page's incoming continuation. */
@@ -217,9 +236,24 @@ function wakeNext(sess: Session, pi: number, current: () => boolean) {
   });
 }
 
-async function showParagraphs(sess: Session, items: { item: PageItem; t: string }[]) {
+async function showParagraphs(
+  sess: Session,
+  items: { item: PageItem; t: string; manual?: boolean; staleReason?: 'glossary' | 'model' }[],
+) {
   const mod = await sess.mod;
-  return Object.fromEntries(items.flatMap(({ item, t }) => mod.displayParts(item, t).map(([id, translation]) => [id, { status: 'done', translation } as ParaState])));
+  return Object.fromEntries(
+    items.flatMap(({ item, t, manual, staleReason }) =>
+      mod.displayParts(item, t).map(([id, translation]) => [
+        id,
+        {
+          status: 'done',
+          translation,
+          ...(manual ? { manual: true } : {}),
+          ...(staleReason ? { staleReason } : {}),
+        } as ParaState,
+      ]),
+    ),
+  );
 }
 
 /** Render the translated page once every paragraph of it has a translation. */
@@ -293,20 +327,42 @@ export async function hydratePageFromCache(pageIndex: number): Promise<Paragraph
   const paras = panelParagraphs(plan);
   if (!current()) return paras;
   const raw = rawFor(sess, plan);
+  const meta = metaFor(sess, plan);
   // this page's items, plus the previous page's item that carries this page's first sentence
   const owner = await incomingOwner(sess, plan);
-  const entries = [...plan.items.map((item, k) => ({ item, k, raw })), ...(owner ? [{ item: owner.item, k: owner.k, raw: rawFor(sess, owner.prev) }] : [])];
+  const ownerMeta = owner ? metaFor(sess, owner.prev) : undefined;
+  const entries = [
+    ...plan.items.map((item, k) => ({ item, k, raw, meta })),
+    ...(owner && ownerMeta ? [{ item: owner.item, k: owner.k, raw: rawFor(sess, owner.prev), meta: ownerMeta }] : []),
+  ];
   const missing = entries.filter((e) => !e.raw[e.k]);
   if (missing.length) {
-    const cached = await getCachedTranslations(
+    const cached = await getCachedTranslationsDetailed(
       missing.map((m) => m.item.text),
       opts(),
     );
     if (!current()) return paras;
-    missing.forEach((m, j) => cached[j] && (m.raw[m.k] = cached[j]));
+    missing.forEach((m, j) => {
+      const hit = cached[j];
+      if (!hit?.result) return;
+      m.raw[m.k] = hit.result;
+      m.meta[m.k] = {
+        manual: hit.manual || undefined,
+        staleReason: hit.kind === 'stale-glossary' ? 'glossary' : hit.kind === 'stale-model' ? 'model' : undefined,
+      };
+    });
   }
   const states = useReader.getState().paraStates;
-  const show = entries.map((e) => ({ item: e.item, t: e.raw[e.k] })).filter((x) => x.t && paraIds(x.item).some((id) => states[id]?.status !== 'done'));
+  const show = entries
+    .map((e) => ({ item: e.item, t: e.raw[e.k], ...e.meta[e.k] }))
+    .filter(
+      (x) =>
+        x.t &&
+        paraIds(x.item).some((id) => {
+          const cur = states[id];
+          return cur?.status !== 'done' || cur?.manual !== x.manual || cur?.staleReason !== x.staleReason;
+        }),
+    );
   if (show.length) {
     const patch = await showParagraphs(sess, show);
     if (current()) useReader.getState().setParaStates(patch);
@@ -475,7 +531,10 @@ export async function runFullText(range?: { from: number; to: number }) {
           });
         const out = await withRetry(() => translateBatch(batch.map((e) => e.item.text), { ...opts(ctrl.signal), onSegment }), ctrl.signal);
         if (!alive()) return;
-        batch.forEach((e, i) => (rawFor(sess, e.plan)[e.k] = out[i]));
+        batch.forEach((e, i) => {
+          rawFor(sess, e.plan)[e.k] = out[i];
+          metaFor(sess, e.plan)[e.k] = {};
+        });
         patch(await showParagraphs(sess, batch.map((e, i) => ({ item: e.item, t: out[i] }))));
         for (const plan of new Set(batch.map((e) => e.plan))) {
           pageProgress(plan);
@@ -544,8 +603,8 @@ export function stopFullText() {
   useReader.getState().setFullTextPaused(false);
 }
 
-/** Retry a single paragraph (and re-render its page when complete). */
-export async function retryParagraph(p: Paragraph) {
+/** Retry a single paragraph (bypasses machine cache by default, preserves manual lock unless unlocked). */
+export async function retryParagraph(p: Paragraph, retryOpts: { bypassCache?: boolean } = {}) {
   const sess = getSession();
   if (!sess) return;
   const current = captureEpoch();
@@ -560,10 +619,13 @@ export async function retryParagraph(p: Paragraph) {
   const set = (st: ParaState) => current() && ids.forEach((id) => useReader.getState().setParaState(id, st));
   set({ status: 'running' });
   try {
-    const [t] = await withRetry(() => translateBatch([item.text], { ...opts(), urgent: true }));
+    const [t] = await withRetry(() =>
+      translateBatch([item.text], { ...opts(), urgent: true, bypassCache: retryOpts.bypassCache ?? true }),
+    );
     if (!current()) return;
     rawFor(sess, plan)[k] = t;
-    const shown = await showParagraphs(sess, [{ item, t }]);
+    const isManual = metaFor(sess, plan)[k]?.manual;
+    const shown = await showParagraphs(sess, [{ item, t, manual: isManual }]);
     if (current()) ids.forEach((id) => shown[id] && useReader.getState().setParaState(id, shown[id]));
     maybeRenderPage(sess, plan, current, true);
     if (item.cont?.crossPage) {
@@ -575,6 +637,221 @@ export async function retryParagraph(p: Paragraph) {
   }
 }
 
+async function resolveOwnerPlan(sess: Session, pageIndex: number, paraId: string): Promise<{ plan: PagePlan; k: number } | null> {
+  let plan = await getPlan(sess, pageIndex);
+  if (plan.incoming?.para.id === paraId) {
+    plan = await getPlan(sess, plan.incoming.fromPage);
+  }
+  const k = plan.items.findIndex((i) => i.para.id === paraId || i.cont?.para.id === paraId);
+  return k >= 0 ? { plan, k } : null;
+}
+
+/** Return raw translation text (preserving `{vN}` placeholders) for inline editing. */
+export async function getRawParagraphTranslation(pageIndex: number, paraId: string): Promise<string | undefined> {
+  const sess = getSession();
+  if (!sess) return undefined;
+  const found = await resolveOwnerPlan(sess, pageIndex, paraId);
+  if (!found) return undefined;
+  const { plan, k } = found;
+  const raw = rawFor(sess, plan);
+  if (!raw[k]) {
+    const [hit] = await getCachedTranslationsDetailed([plan.items[k].text], opts());
+    if (hit?.result) raw[k] = hit.result;
+  }
+  return raw[k] || undefined;
+}
+
+/** Save a user-edited translation, lock it against automatic re-translation, and re-render the PDF page. */
+export async function setManualParagraphTranslation(p: Paragraph, editedText: string): Promise<void> {
+  const sess = getSession();
+  if (!sess || !editedText.trim()) return;
+  const current = captureEpoch();
+  const found = await resolveOwnerPlan(sess, p.pageIndex, p.id);
+  if (!found) return;
+  const { plan, k } = found;
+  const item = plan.items[k];
+  const trimmed = editedText.trim();
+  await saveManualTranslation(sess.docId, item.text, trimmed);
+  if (!current()) return;
+  rawFor(sess, plan)[k] = trimmed;
+  metaFor(sess, plan)[k] = { manual: true };
+  const shown = await showParagraphs(sess, [{ item, t: trimmed, manual: true }]);
+  useReader.getState().setParaStates(shown);
+  maybeRenderPage(sess, plan, current, true);
+  if (item.cont?.crossPage) {
+    const n = await getPlan(sess, plan.pageIndex + 1);
+    if (sess.incomingUsed.has(n.pageIndex) || useReader.getState().pageStates[n.pageIndex]) maybeRenderPage(sess, n, current, true);
+  }
+}
+
+/** Unlock a manually locked paragraph and restore the latest machine translation from cache/settings. */
+export async function unlockParagraphTranslation(p: Paragraph): Promise<void> {
+  const sess = getSession();
+  if (!sess) return;
+  const current = captureEpoch();
+  const found = await resolveOwnerPlan(sess, p.pageIndex, p.id);
+  if (!found) return;
+  const { plan, k } = found;
+  const item = plan.items[k];
+  await unlockManualTranslation(sess.docId, item.text);
+  if (!current()) return;
+  rawFor(sess, plan)[k] = '';
+  metaFor(sess, plan)[k] = {};
+  await hydratePageFromCache(plan.pageIndex);
+  if (current() && rawFor(sess, plan)[k]) {
+    maybeRenderPage(sess, plan, current, true);
+    if (item.cont?.crossPage) {
+      const n = await getPlan(sess, plan.pageIndex + 1);
+      if (sess.incomingUsed.has(n.pageIndex) || useReader.getState().pageStates[n.pageIndex]) maybeRenderPage(sess, n, current, true);
+    }
+  }
+}
+
+/** Re-translate all non-locked paragraphs on a single page using current model/glossary/language settings. */
+export async function retranslatePage(pageIndex: number): Promise<{ retranslated: number; skippedManual: number }> {
+  const sess = getSession();
+  if (!sess) return { retranslated: 0, skippedManual: 0 };
+  const current = captureEpoch();
+  await hydratePageFromCache(pageIndex);
+  if (!current()) return { retranslated: 0, skippedManual: 0 };
+  const plan = await getPlan(sess, pageIndex);
+  const raw = rawFor(sess, plan);
+  const meta = metaFor(sess, plan);
+  const cached = await getCachedTranslationsDetailed(
+    plan.items.map((it) => it.text),
+    opts(),
+  );
+  if (!current()) return { retranslated: 0, skippedManual: 0 };
+  let skippedManual = 0;
+  const todo: number[] = [];
+  plan.items.forEach((_, k) => {
+    if (cached[k]?.manual || meta[k]?.manual) skippedManual++;
+    else todo.push(k);
+  });
+  if (!todo.length) return { retranslated: 0, skippedManual };
+
+  const patch = Object.fromEntries(todo.flatMap((k) => paraIds(plan.items[k]).map((id) => [id, { status: 'running' } as ParaState])));
+  useReader.getState().setParaStates(patch);
+  try {
+    const outputs = await withRetry(() =>
+      translateBatch(
+        todo.map((k) => plan.items[k].text),
+        { ...opts(), bypassCache: true, urgent: true },
+      ),
+    );
+    if (!current()) return { retranslated: 0, skippedManual };
+    const updated: { item: PageItem; t: string }[] = [];
+    todo.forEach((k, idx) => {
+      raw[k] = outputs[idx];
+      meta[k] = {};
+      updated.push({ item: plan.items[k], t: outputs[idx] });
+    });
+    useReader.getState().setParaStates(await showParagraphs(sess, updated));
+    maybeRenderPage(sess, plan, current, true);
+    return { retranslated: todo.length, skippedManual };
+  } catch (e) {
+    const msg = describeError(e);
+    useReader.getState().setParaStates(
+      Object.fromEntries(todo.flatMap((k) => paraIds(plan.items[k]).map((id) => [id, { status: 'error', error: msg } as ParaState]))),
+    );
+    throw e;
+  }
+}
+
+/** Find paragraphs in the current document whose source text matches any modified glossary term. */
+export async function countGlossaryAffected(terms: string[]): Promise<{ count: number; pages: number[] }> {
+  const needles = [...new Set(terms.map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  if (!needles.length) return { count: 0, pages: [] };
+  const sess = getSession();
+  if (!sess) return { count: 0, pages: [] };
+  const docRows = await db.translations.where('docId').equals(sess.docId).toArray();
+  const translatedSources = new Set(docRows.map((r) => r.source).filter(Boolean));
+  const pages = new Set<number>();
+  let count = 0;
+
+  for (let pi = 0; pi < sess.pdf.numPages; pi++) {
+    const hasSession = sess.raw.get(pi)?.some(Boolean) || !!useReader.getState().pageStates[pi];
+    if (!hasSession && !translatedSources.size) continue;
+    const plan = await getPlan(sess, pi);
+    for (let k = 0; k < plan.items.length; k++) {
+      const item = plan.items[k];
+      const hasAny = !!sess.raw.get(pi)?.[k] || translatedSources.has(item.text);
+      if (!hasAny) continue;
+      const lower = item.text.toLowerCase();
+      if (needles.some((n) => lower.includes(n))) {
+        count++;
+        pages.add(pi + 1);
+      }
+    }
+  }
+  return { count, pages: [...pages].sort((a, b) => a - b) };
+}
+
+/** Re-translate ONLY previously translated paragraphs whose source contains any modified glossary term (skipping manual locks). */
+export async function retranslateGlossaryTerms(terms: string[]): Promise<{ retranslated: number; skippedManual: number }> {
+  const needles = [...new Set(terms.map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  const sess = getSession();
+  if (!needles.length || !sess) return { retranslated: 0, skippedManual: 0 };
+  const current = captureEpoch();
+  const docRows = await db.translations.where('docId').equals(sess.docId).toArray();
+  const translatedSources = new Set(docRows.map((r) => r.source).filter(Boolean));
+
+  const targets: { plan: PagePlan; k: number; item: PageItem }[] = [];
+  let skippedManual = 0;
+  for (let pi = 0; pi < sess.pdf.numPages; pi++) {
+    const plan = await getPlan(sess, pi);
+    const itemsMatching = plan.items
+      .map((item, k) => ({ item, k }))
+      .filter(({ item, k }) => {
+        const hasAny = !!sess.raw.get(pi)?.[k] || translatedSources.has(item.text);
+        if (!hasAny) return false;
+        const lower = item.text.toLowerCase();
+        return needles.some((n) => lower.includes(n));
+      });
+    if (!itemsMatching.length) continue;
+    const details = await getCachedTranslationsDetailed(
+      itemsMatching.map((x) => x.item.text),
+      opts(),
+    );
+    if (!current()) return { retranslated: 0, skippedManual };
+    itemsMatching.forEach(({ item, k }, idx) => {
+      if (details[idx]?.manual) skippedManual++;
+      else targets.push({ plan, k, item });
+    });
+  }
+
+  if (!targets.length) return { retranslated: 0, skippedManual };
+  const affectedPlans = new Set(targets.map((t) => t.plan));
+  useReader.getState().setParaStates(
+    Object.fromEntries(targets.flatMap((t) => paraIds(t.item).map((id) => [id, { status: 'running' } as ParaState]))),
+  );
+
+  const batches = makeBatches(targets, Math.max(1, getSettings().batchSize));
+  for (const batch of batches) {
+    if (!current()) break;
+    const outputs = await withRetry(() =>
+      translateBatch(
+        batch.map((b) => b.item.text),
+        { ...opts(), bypassCache: true, urgent: true },
+      ),
+    );
+    if (!current()) break;
+    batch.forEach((b, idx) => {
+      rawFor(sess, b.plan)[b.k] = outputs[idx];
+      metaFor(sess, b.plan)[b.k] = {};
+    });
+    useReader.getState().setParaStates(await showParagraphs(sess, batch.map((b, idx) => ({ item: b.item, t: outputs[idx] }))));
+  }
+
+  if (current()) {
+    for (const plan of affectedPlans) {
+      maybeRenderPage(sess, plan, current, true);
+      wakeNext(sess, plan.pageIndex, current);
+    }
+  }
+  return { retranslated: targets.length, skippedManual };
+}
+
 /** Call when translation-affecting settings change: stop work and drop shown results. */
 export function invalidateTranslations() {
   stopFullText();
@@ -583,6 +860,7 @@ export function invalidateTranslations() {
     s.abort = new AbortController();
     s.incomingUsed.clear();
     s.raw.clear();
+    s.meta.clear();
     s.rendering.clear();
   }
   useReader.getState().resetTranslations();
