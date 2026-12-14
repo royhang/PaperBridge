@@ -404,6 +404,141 @@ a {
 .reader-body {
   display: flex;
   min-height: 0;
+  position: relative;
+}
+
+/* ---------- PDF Outline Sidebar & In-PDF Search Bar ---------- */
+.outline-sidebar {
+  width: 248px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--border);
+  z-index: 4;
+}
+.outline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+}
+.outline-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 4px;
+}
+.outline-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--fg);
+  line-height: 1.35;
+}
+.outline-item:hover {
+  background: var(--bg-hover);
+}
+.outline-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.outline-caret {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 0;
+}
+.outline-caret:hover {
+  background: var(--bg-sunken);
+  color: var(--fg);
+}
+.outline-caret-spacer {
+  width: 18px;
+  flex: none;
+}
+.outline-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.outline-page {
+  font-size: 11px;
+  color: var(--fg-subtle);
+  flex: none;
+}
+.pdf-search-bar {
+  position: absolute;
+  top: 12px;
+  right: 22px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  max-width: calc(100% - 24px);
+}
+.pdf-search-input {
+  width: 190px;
+  min-width: 90px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+}
+.pdf-search-count {
+  font-size: 11.5px;
+  color: var(--fg-subtle);
+  white-space: nowrap;
+  min-width: 44px;
+  text-align: center;
+}
+.hl.search-hit {
+  background: rgba(250, 204, 21, 0.45);
+  box-shadow: inset 0 -1px 0 rgba(217, 119, 6, 0.55);
+}
+.hl.search-hit.active {
+  background: rgba(249, 115, 22, 0.52);
+  outline: 2px solid #ea580c;
+  outline-offset: 0;
+}
+@media (max-width: 760px) {
+  .outline-sidebar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    box-shadow: var(--shadow);
+  }
+  .pdf-search-bar {
+    right: 10px;
+    top: 8px;
+  }
+  .pdf-search-input {
+    width: 120px;
+  }
 }
 .viewer {
   flex: 1;

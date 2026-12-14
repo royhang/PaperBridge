@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { PDFDocumentProxy } from '../pdf/loader';
+import type { PdfSearchMatch } from '../lib/pdfSearch';
 import { db, type InkTarget, type NRect } from '../db/db';
 import type { ReaderSnapshot } from './tabs';
 
@@ -94,6 +95,16 @@ interface ReaderStore {
   pencilOnly: boolean;
   /** Immersive reading mode: collapses the top tab bar to maximize reading & Apple Pencil canvas on iPadOS/laptop. */
   focusMode: boolean;
+  /** Left PDF outline/bookmarks sidebar visibility. */
+  outlineOpen: boolean;
+  /** In-PDF search bar & results state. */
+  searchOpen: boolean;
+  searchQuery: string;
+  searchCaseSensitive: boolean;
+  searchMatches: PdfSearchMatch[];
+  searchActiveIndex: number;
+  searchIndexing: boolean;
+  searchFocusNonce: number;
 
   setInkTool: (t: InkTool) => void;
   setPenColor: (c: string) => void;
@@ -102,6 +113,15 @@ interface ReaderStore {
   setPencilOnly: (b: boolean) => void;
   setFocusMode: (b: boolean) => void;
   toggleFocusMode: () => void;
+  setOutlineOpen: (b: boolean) => void;
+  toggleOutline: () => void;
+  openSearch: () => void;
+  closeSearch: () => void;
+  setSearchQuery: (q: string) => void;
+  setSearchCaseSensitive: (b: boolean) => void;
+  setSearchResults: (matches: PdfSearchMatch[], activeIndex?: number) => void;
+  setSearchActiveIndex: (i: number) => void;
+  setSearchIndexing: (b: boolean) => void;
   handoffTo: (target: 'glossary' | 'chat', text: string, pin?: PinnedSelection) => void;
   consumeHandoff: () => void;
   open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode) => void;
@@ -159,6 +179,14 @@ export const useReader = create<ReaderStore>()((set) => ({
     !!window.matchMedia?.('(pointer: coarse)').matches &&
     Math.min(window.screen?.width || window.innerWidth, window.screen?.height || window.innerHeight) >= 600,
   focusMode: false,
+  outlineOpen: false,
+  searchOpen: false,
+  searchQuery: '',
+  searchCaseSensitive: false,
+  searchMatches: [],
+  searchActiveIndex: -1,
+  searchIndexing: false,
+  searchFocusNonce: 0,
 
   setInkTool: (inkTool) => set({ inkTool, selection: null }),
   setPenColor: (penColor) => set({ penColor }),
@@ -167,6 +195,31 @@ export const useReader = create<ReaderStore>()((set) => ({
   setPencilOnly: (pencilOnly) => set({ pencilOnly }),
   setFocusMode: (focusMode) => set({ focusMode }),
   toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
+  setOutlineOpen: (outlineOpen) => set({ outlineOpen }),
+  toggleOutline: () => set((s) => ({ outlineOpen: !s.outlineOpen })),
+  openSearch: () => set((s) => ({ searchOpen: true, searchFocusNonce: s.searchFocusNonce + 1 })),
+  closeSearch: () =>
+    set({
+      searchOpen: false,
+      searchQuery: '',
+      searchMatches: [],
+      searchActiveIndex: -1,
+      searchIndexing: false,
+    }),
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setSearchCaseSensitive: (searchCaseSensitive) => set({ searchCaseSensitive }),
+  setSearchResults: (searchMatches, activeIndex) =>
+    set((s) => ({
+      searchMatches,
+      searchActiveIndex:
+        activeIndex !== undefined
+          ? activeIndex
+          : searchMatches.length === 0
+            ? -1
+            : Math.min(Math.max(0, s.searchActiveIndex), searchMatches.length - 1),
+    })),
+  setSearchActiveIndex: (searchActiveIndex) => set({ searchActiveIndex }),
+  setSearchIndexing: (searchIndexing) => set({ searchIndexing }),
 
   handoffTo: (target, text, pin) =>
     set((s) => ({
@@ -196,6 +249,12 @@ export const useReader = create<ReaderStore>()((set) => ({
         focusParagraph: null,
         fullTextRunning: false,
         fullTextPaused: false,
+        outlineOpen: false,
+        searchOpen: false,
+        searchQuery: '',
+        searchMatches: [],
+        searchActiveIndex: -1,
+        searchIndexing: false,
         scrollTarget: page > 0 ? { pageIndex: page, nonce: ++scrollSeq } : null,
       };
     }),
@@ -211,6 +270,12 @@ export const useReader = create<ReaderStore>()((set) => ({
       pageStates: {},
       fullTextRunning: false,
       fullTextPaused: false,
+      outlineOpen: false,
+      searchOpen: false,
+      searchQuery: '',
+      searchMatches: [],
+      searchActiveIndex: -1,
+      searchIndexing: false,
     }),
   setScale: (scale) => set({ scale: Math.min(4, Math.max(0.5, Math.round(scale * 100) / 100)) }),
   setCurrentPage: (currentPage) => set({ currentPage }),

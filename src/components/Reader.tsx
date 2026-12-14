@@ -11,6 +11,8 @@ import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { getReaderSnapshot, getWarmPdf, saveReaderSnapshot, setWarmPdf, useTabs } from '../store/tabs';
 import { Icon } from './Icon';
+import { OutlineSidebar } from './OutlineSidebar';
+import { PdfSearchBar } from './PdfSearchBar';
 import { PdfView } from './PdfView';
 import { SidePanel } from './SidePanel';
 
@@ -178,6 +180,8 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       <Toolbar active={active} />
       <InkToolbar docId={docId} />
       <div className="reader-body">
+        <OutlineSidebar />
+        <PdfSearchBar />
         {pdf ? (
           <PdfView />
         ) : (
@@ -207,6 +211,11 @@ function Toolbar({ active }: { active: boolean }) {
   const scrollTo = useReader((s) => s.scrollTo);
   const sideOpen = useReader((s) => s.sideOpen);
   const toggleSide = useReader((s) => s.toggleSide);
+  const outlineOpen = useReader((s) => s.outlineOpen);
+  const toggleOutline = useReader((s) => s.toggleOutline);
+  const searchOpen = useReader((s) => s.searchOpen);
+  const openSearch = useReader((s) => s.openSearch);
+  const closeSearch = useReader((s) => s.closeSearch);
   const viewMode = useReader((s) => s.viewMode);
   const setViewMode = useReader((s) => s.setViewMode);
   const inkTool = useReader((s) => s.inkTool);
@@ -242,16 +251,20 @@ function Toolbar({ active }: { active: boolean }) {
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement).tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const st = useReader.getState();
-      if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
-        e.preventDefault();
-        st.setScale(st.scale * 1.1);
-      } else if ((e.ctrlKey || e.metaKey) && e.key === '-') {
-        e.preventDefault();
-        st.setScale(st.scale / 1.1);
-      } else if (e.key === 'Escape') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (!document.querySelector('.overlay')) {
+          e.preventDefault();
+          st.openSearch();
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (st.searchOpen) {
+          e.preventDefault();
+          st.closeSearch();
+          return;
+        }
         if (st.focusMode) {
           st.setFocusMode(false);
           if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
@@ -259,6 +272,16 @@ function Toolbar({ active }: { active: boolean }) {
         st.setSelection(null);
         st.setPinnedSelection(null);
         window.getSelection()?.removeAllRanges();
+        return;
+      }
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        st.setScale(st.scale * 1.1);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '-') {
+        e.preventDefault();
+        st.setScale(st.scale / 1.1);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -282,6 +305,24 @@ function Toolbar({ active }: { active: boolean }) {
         {title}
       </div>
       <div className="spacer" />
+      <button
+        className={`icon-btn${outlineOpen ? ' active' : ''}`}
+        title="目录大纲"
+        aria-label="目录大纲"
+        disabled={!pdf}
+        onClick={toggleOutline}
+      >
+        <Icon name="list" size={16} />
+      </button>
+      <button
+        className={`icon-btn${searchOpen ? ' active' : ''}`}
+        title="页内搜索 (Ctrl/Cmd+F)"
+        aria-label="页内搜索"
+        disabled={!pdf}
+        onClick={() => (searchOpen ? closeSearch() : openSearch())}
+      >
+        <Icon name="search" size={16} />
+      </button>
       <button className="icon-btn hide-sm" title="上一页" onClick={() => go(page - 1)}>
         <Icon name="up" size={16} />
       </button>

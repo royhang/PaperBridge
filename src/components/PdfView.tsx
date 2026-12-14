@@ -11,6 +11,7 @@ import { cleanSelectedText } from '../lib/text';
 import { inkStrokeLayer } from '../lib/ink';
 import { computeCanvasDpr, viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
+import type { PdfSearchMatch } from '../lib/pdfSearch';
 import { InkLayer } from './InkLayer';
 
 interface Size {
@@ -77,6 +78,18 @@ export function PdfView() {
 
   const notes = useLiveQuery(() => db.notes.where('docId').equals(docId).toArray(), [docId]);
   const inks = useLiveQuery(() => db.inks.where('docId').equals(docId).toArray(), [docId]);
+  const searchMatches = useReader((s) => s.searchMatches);
+  const searchActiveIndex = useReader((s) => s.searchActiveIndex);
+
+  const searchMatchesByPage = useMemo(() => {
+    const map = new Map<number, Array<{ match: PdfSearchMatch; globalIndex: number }>>();
+    searchMatches.forEach((match, globalIndex) => {
+      const list = map.get(match.pageIndex);
+      if (list) list.push({ match, globalIndex });
+      else map.set(match.pageIndex, [{ match, globalIndex }]);
+    });
+    return map;
+  }, [searchMatches]);
 
   const notesByLayer = useMemo(() => {
     const original = new Map<number, NoteRecord[]>();
@@ -409,6 +422,8 @@ export function PdfView() {
                 docId={docId}
                 notes={notesByLayer.original.get(i) ?? EMPTY_NOTES}
                 inks={inksByLayer.original.get(i) ?? EMPTY_INKS}
+                searchHits={searchMatchesByPage.get(i)}
+                activeSearchIndex={searchActiveIndex}
               />
             )}
             {viewMode !== 'original' && (
@@ -441,9 +456,11 @@ interface PageProps {
   onRef: (index: number, el: HTMLDivElement | null) => void;
   notes?: NoteRecord[];
   inks?: InkStroke[];
+  searchHits?: Array<{ match: PdfSearchMatch; globalIndex: number }>;
+  activeSearchIndex?: number;
 }
 
-const PageView = memo(function PageView({ index, size, scale, pdf, docId, observePage, onRef, notes, inks }: PageProps) {
+const PageView = memo(function PageView({ index, size, scale, pdf, docId, observePage, onRef, notes, inks, searchHits, activeSearchIndex }: PageProps) {
   const holderRef = useRef<HTMLDivElement | null>(null);
   const canvasHolder = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
@@ -565,6 +582,19 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
         </div>
       )}
       <PinnedSelectionLayer index={index} layer="original" />
+      {searchHits && searchHits.length > 0 && (
+        <div className="hl-layer search-hl-layer">
+          {searchHits.flatMap(({ match, globalIndex }) =>
+            match.rects.map((r, j) => (
+              <div
+                key={`sh-${match.id}-${j}`}
+                className={`hl search-hit${globalIndex === activeSearchIndex ? ' active' : ''}`}
+                style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` }}
+              />
+            )),
+          )}
+        </div>
+      )}
       <div ref={textRef} />
       <InkLayer docId={docId} pageIndex={index} layer="original" width={w} height={h} scale={scale} strokes={inks} />
       {visible && <ParagraphLayer pdf={pdf} docId={docId} index={index} scale={scale} />}
