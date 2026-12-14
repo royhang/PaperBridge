@@ -1,6 +1,7 @@
 import { db, type DocRecord } from '../db/db';
 import { desktop } from '../lib/desktop';
 import type { PDFDocumentProxy } from '../pdf/loader';
+import type { PdfAnnotationOptions } from '../pdfout/annotations';
 import { ensurePdfBlobDownloaded } from './sync';
 
 export function download(filename: string, data: string | Blob, type = 'text/markdown;charset=utf-8') {
@@ -69,14 +70,34 @@ async function resolvePdfBlob(
   return (await db.blobs.get(doc.id))?.blob ?? null;
 }
 
-/** Download a single paper's original PDF to local disk (fetches from cloud on demand if needed). */
+/** Download a single paper's original PDF to local disk (optionally with highlights, ink, and comments). */
 export async function exportDocPdf(
   doc: Pick<DocRecord, 'id' | 'title' | 'fileName' | 'hasPdf' | 'hash'>,
   onProgress?: (msg: string) => void,
+  opts?: { annotations?: PdfAnnotationOptions },
 ): Promise<void> {
   const blob = await resolvePdfBlob(doc, onProgress);
   if (!blob) {
     throw new Error('未找到该文献的 PDF 文件（若为云端文献，请确认已登录云同步且网络畅通）。');
+  }
+  const ann = opts?.annotations;
+  const wantAnn = !!(ann?.includeHighlights || ann?.includeInk || ann?.includeComments);
+  if (wantAnn) {
+    const [notes, inks] = await Promise.all([
+      db.notes.where('docId').equals(doc.id).toArray(),
+      db.inks.where('docId').equals(doc.id).toArray(),
+    ]);
+    const hasOrigData =
+      notes.some((n) => n.layer !== 'translated' && ((ann?.includeHighlights && n.rects?.length) || (ann?.includeComments && n.comment?.trim()))) ||
+      (ann?.includeInk && inks.some((s) => s.layer !== 'translated' && s.points?.length));
+    if (hasOrigData) {
+      onProgress?.('正在写入高亮与手写批注…');
+      const { buildAnnotatedOriginalPdf } = await import('../pdfout/annotations');
+      const annotatedBytes = await buildAnnotatedOriginalPdf(await blob.arrayBuffer(), notes, inks, ann!);
+      const base = pdfDownloadName(doc).replace(/\.pdf$/i, '');
+      download(`${base}-annotated.pdf`, new Blob([annotatedBytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' }), 'application/pdf');
+      return;
+    }
   }
   download(pdfDownloadName(doc), blob, 'application/pdf');
 }

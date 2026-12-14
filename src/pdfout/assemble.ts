@@ -310,7 +310,7 @@ function pageBounds({ x, y, width, height }: ReturnType<PDFPage['getMediaBox']>)
   return { left: x, bottom: y, right: x + width, top: y + height };
 }
 
-function sideBySideGeometry(page: PDFPage) {
+export function sideBySideGeometry(page: PDFPage) {
   const media = pageBounds(page.getMediaBox());
   const crop = pageBounds(page.getCropBox());
   const intersection = {

@@ -21,6 +21,12 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
   const readerPdf = useReader((s) => s.pdf);
   const readerCurrent = useReader((s) => s.currentPage);
   const doc = useLiveQuery(() => db.docs.get(docId), [docId]);
+  const noteCount = useLiveQuery(() => db.notes.where('docId').equals(docId).count(), [docId]) ?? 0;
+  const inkCount = useLiveQuery(() => db.inks.where('docId').equals(docId).count(), [docId]) ?? 0;
+  const commentCount = useLiveQuery(
+    async () => (await db.notes.where('docId').equals(docId).toArray()).filter((n) => n.comment?.trim()).length,
+    [docId],
+  ) ?? 0;
 
   const isReaderDoc = readerDocId === docId;
   const title = (isReaderDoc ? readerTitle : doc?.title) || doc?.title || '未命名文献';
@@ -38,6 +44,11 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
   const [origMsg, setOrigMsg] = useState('');
   const [origError, setOrigError] = useState('');
   const [showDiag, setShowDiag] = useState(false);
+  const [includeHighlights, setIncludeHighlights] = useState(true);
+  const [includeInk, setIncludeInk] = useState(true);
+  const [includeComments, setIncludeComments] = useState(false);
+
+  const annOpts = { includeHighlights, includeInk, includeComments };
 
   const to = Math.min(numPages, Math.max(1, customTo ?? numPages));
 
@@ -52,6 +63,7 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
       await exportDocPdf(
         record ?? { id: docId, title, fileName: `${safeName(title)}.pdf`, hasPdf: true, hash: '' },
         (m) => setOrigMsg(m),
+        { annotations: annOpts },
       );
       setOrigMsg('已开始下载原文 PDF');
     } catch (e) {
@@ -77,6 +89,7 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
       from: Math.max(0, a),
       to: Math.min(numPages - 1, b),
       autoDownload,
+      annotations: annOpts,
     });
   };
 
@@ -178,6 +191,27 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
               </label>
             </div>
             {mode === 'mono' && range !== 'all' && <div className="hint">范围外的页面保留原文。</div>}
+          </div>
+
+          <div className="field">
+            <label>批注内容（同步作用于「下载原文」与「译文 PDF」）</label>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 14 }}>
+              <label className="row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={includeHighlights} onChange={(e) => setIncludeHighlights(e.target.checked)} disabled={running} />
+                包含高亮标记{noteCount > 0 ? ` (${noteCount})` : ''}
+              </label>
+              <label className="row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={includeInk} onChange={(e) => setIncludeInk(e.target.checked)} disabled={running} />
+                包含手写笔迹{inkCount > 0 ? ` (${inkCount})` : ''}
+              </label>
+              <label className="row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={includeComments} onChange={(e) => setIncludeComments(e.target.checked)} disabled={running} />
+                包含文字评论{commentCount > 0 ? ` (${commentCount})` : ''}
+              </label>
+            </div>
+            {(noteCount > 0 || inkCount > 0) && (
+              <div className="hint">原文批注烧录至原文页，译文批注烧录至译文页，跨软件打开与打印均清晰保留。</div>
+            )}
           </div>
 
           <div className="row" style={{ marginTop: 4, flexWrap: 'wrap' }}>

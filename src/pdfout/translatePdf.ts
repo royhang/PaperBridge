@@ -16,10 +16,14 @@
  */
 import fontkit from '@pdf-lib/fontkit';
 import { PDFDict, PDFDocument, PDFRef, StandardFonts, type PDFFont } from 'pdf-lib';
+import type { InkStroke, NoteRecord } from '../db/db';
+import { inkStrokeLayer } from '../lib/ink';
+import { noteLayer } from '../lib/selection';
 import type { Paragraph } from '../pdf/types';
 import { cacheWriter, translateBatch, translateText } from '../services/translate';
 import { getSettings } from '../store/settings';
-import { assembleInterleaved, assembleSideBySide, hidePageLinkBorders } from './assemble';
+import { addPageCommentAnnotations, burnPageVectorAnnotations, type PdfAnnotationOptions } from './annotations';
+import { assembleInterleaved, assembleSideBySide, hidePageLinkBorders, sideBySideGeometry } from './assemble';
 import { PLACEHOLDER_RULE, throwIfAborted, withRetry } from './common';
 import { readPageText, removeShowOps, ruleKey, type Rgb, type RuleOp, type ShowOp } from './engine';
 import { getCjkSubsetter } from './fonts';
@@ -41,6 +45,7 @@ export interface PdfTranslateOptions {
   to: number;
   signal?: AbortSignal;
   onProgress?: (msg: string, frac?: number) => void;
+  annotations?: PdfAnnotationOptions & { notes?: NoteRecord[]; inks?: InkStroke[] };
 }
 
 export interface PdfTranslateStats {
@@ -1613,12 +1618,76 @@ export async function buildTranslatedPdf(opts: PdfTranslateOptions): Promise<Pdf
   });
 
   say('生成文件…', 0.99);
+  const ann = opts.annotations;
+  const wantVectors = !!(ann?.includeHighlights || ann?.includeInk);
+  const wantComments = !!ann?.includeComments;
+  const origNotesByPage = new Map<number, NoteRecord[]>();
+  const transNotesByPage = new Map<number, NoteRecord[]>();
+  const origInksByPage = new Map<number, InkStroke[]>();
+  const transInksByPage = new Map<number, InkStroke[]>();
+  if (wantVectors || wantComments) {
+    for (const n of ann?.notes ?? []) {
+      const target = noteLayer(n) === 'translated' ? transNotesByPage : origNotesByPage;
+      const list = target.get(n.pageIndex) ?? [];
+      list.push(n);
+      target.set(n.pageIndex, list);
+    }
+    for (const s of ann?.inks ?? []) {
+      const target = inkStrokeLayer(s) === 'translated' ? transInksByPage : origInksByPage;
+      const list = target.get(s.pageIndex) ?? [];
+      list.push(s);
+      target.set(s.pageIndex, list);
+    }
+  }
+
   let result: PDFDocument = doc;
-  if (opts.mode !== 'mono') {
+  if (opts.mode === 'mono') {
+    if (wantVectors || wantComments) {
+      const pages = doc.getPages();
+      for (let i = 0; i < pages.length; i++) {
+        const useTransLayer = translated.has(i);
+        const pNotes = (useTransLayer ? transNotesByPage : origNotesByPage).get(i) ?? [];
+        const pInks = (useTransLayer ? transInksByPage : origInksByPage).get(i) ?? [];
+        if (wantVectors) burnPageVectorAnnotations(pages[i], pNotes, pInks, ann!);
+        if (wantComments) addPageCommentAnnotations(pages[i], pNotes);
+      }
+    }
+  } else {
     // pdf-lib writes embedded fonts lazily on save(); finalize them before pages are copied out
     await doc.flush();
     const orig = await PDFDocument.load(opts.bytes.slice(0), { ignoreEncryption: true });
+    if (wantVectors || (opts.mode === 'dual' && wantComments)) {
+      const origPages = orig.getPages();
+      const transPages = doc.getPages();
+      for (let i = 0; i < origPages.length; i++) {
+        const oNotes = origNotesByPage.get(i) ?? [];
+        const oInks = origInksByPage.get(i) ?? [];
+        if (wantVectors) burnPageVectorAnnotations(origPages[i], oNotes, oInks, ann!);
+        if (opts.mode === 'dual' && wantComments) addPageCommentAnnotations(origPages[i], oNotes);
+
+        if (translated.has(i) && transPages[i]) {
+          const tNotes = transNotesByPage.get(i) ?? [];
+          const tInks = transInksByPage.get(i) ?? [];
+          if (wantVectors) burnPageVectorAnnotations(transPages[i], tNotes, tInks, ann!);
+          if (opts.mode === 'dual' && wantComments) addPageCommentAnnotations(transPages[i], tNotes);
+        }
+      }
+      await doc.flush();
+    }
     result = opts.mode === 'side' ? await assembleSideBySide(doc, orig, translated) : await assembleInterleaved(doc, orig, translated);
+    if (opts.mode === 'side' && wantComments) {
+      const outPages = result.getPages();
+      const origPages = orig.getPages();
+      for (let i = 0; i < outPages.length && i < origPages.length; i++) {
+        const oNotes = origNotesByPage.get(i) ?? [];
+        const tNotes = transNotesByPage.get(i) ?? [];
+        addPageCommentAnnotations(outPages[i], oNotes, [0, 0], origPages[i]);
+        if (translated.has(i) && tNotes.length) {
+          const geom = sideBySideGeometry(origPages[i]);
+          addPageCommentAnnotations(outPages[i], tNotes, geom.offset, origPages[i]);
+        }
+      }
+    }
   }
   result.setTitle(`${opts.title}（译文）`);
   result.setProducer('PaperBridge');

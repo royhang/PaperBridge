@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { db, uid } from '../db/db';
+import type { PdfAnnotationOptions } from '../pdfout/annotations';
 import type { PageDiag, PdfMode, PdfTranslateOptions, PdfTranslateStats } from '../pdfout/translatePdf';
 import { download } from '../services/export';
 import { ensurePdfBlobDownloaded } from '../services/sync';
@@ -39,6 +40,7 @@ export interface StartPdfExportOptions {
   from: number;
   to: number;
   autoDownload: boolean;
+  annotations?: PdfAnnotationOptions;
 }
 
 export interface PdfExportDeps {
@@ -186,6 +188,17 @@ export const usePdfExport = create<PdfExportStore>()((set, get) => ({
         deps?.buildPdf ??
         (async (buildOpts: PdfTranslateOptions) => (await import('../pdfout/translatePdf')).buildTranslatedPdf(buildOpts));
 
+      const ann = opts.annotations;
+      const wantAnn = !!(ann?.includeHighlights || ann?.includeInk || ann?.includeComments);
+      let annotationsPayload: PdfTranslateOptions['annotations'] | undefined;
+      if (wantAnn) {
+        const [notes, inks] = await Promise.all([
+          db.notes.where('docId').equals(docId).toArray().catch(() => []),
+          db.inks.where('docId').equals(docId).toArray().catch(() => []),
+        ]);
+        annotationsPayload = { ...ann, notes, inks };
+      }
+
       const { bytes: outBytes, stats, diagnostics } = await buildPdf({
         docId,
         title,
@@ -194,6 +207,7 @@ export const usePdfExport = create<PdfExportStore>()((set, get) => ({
         from,
         to,
         signal: ctrl.signal,
+        annotations: annotationsPayload,
         onProgress: (msg, frac) => {
           set((s) => {
             const cur = s.jobs[docId];
