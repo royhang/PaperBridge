@@ -10,7 +10,18 @@ import { makeContext } from '../providers/http';
 import { parseApiSnippet } from '../providers/quickParse';
 import { LLM_KINDS, type ProviderConfig, type ProviderKind } from '../providers/types';
 import { ensureOk } from '../providers/sse';
-import { checkSyncServer, loginAccount, logoutAccount, registerAccount, syncNow, triggerPdfPrefetch } from '../services/sync';
+import {
+  UnsyncedLogoutError,
+  checkSyncServer,
+  getPendingSyncSummary,
+  loginAccount,
+  logoutAccount,
+  registerAccount,
+  retryPendingUploads,
+  syncNow,
+  triggerPdfPrefetch,
+  type PendingSyncSummary,
+} from '../services/sync';
 import { download } from '../services/export';
 import { describeError } from '../services/translate';
 import { APP_VERSION, checkForUpdates, type UpdateInfo } from '../services/update';
@@ -1258,6 +1269,9 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
   const [localDocCount, setLocalDocCount] = useState(0);
   const [mergeLocalOnLogin, setMergeLocalOnLogin] = useState(false);
   const [mergeLocalOnRegister, setMergeLocalOnRegister] = useState(true);
+  const [logoutGuard, setLogoutGuard] = useState<PendingSyncSummary | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
+  const uploadList = Object.values(sync.pendingUploads ?? {});
 
   useEffect(() => {
     if (sync.token && sync.username) return;
@@ -1330,7 +1344,9 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
             {sync.status === 'syncing'
               ? sync.progress || '正在同步…'
               : sync.lastSyncAt
-                ? `上次同步：${new Date(sync.lastSyncAt).toLocaleString()}（版本 r${sync.lastRevision}）`
+                ? `上次同步：${new Date(sync.lastSyncAt).toLocaleString()}（版本 r${sync.lastRevision}）· ${
+                    uploadList.length > 0 ? `题录已同步，仍有 ${uploadList.length} 个 PDF 待上传` : '题录与附件已全部同步'
+                  }`
                 : '尚未同步'}
           </div>
           {sync.lastError && (
@@ -1339,6 +1355,52 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
             </div>
           )}
         </div>
+
+        {uploadList.length > 0 && (
+          <div className="sync-card" style={{ marginTop: 12 }}>
+            <div className="row" style={{ marginBottom: 6 }}>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>附件上传队列（{uploadList.length}）</div>
+              <div className="spacer" />
+              <button
+                className="btn sm primary"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await retryPendingUploads();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <Icon name="upload" size={13} /> 立即重试上传
+              </button>
+            </div>
+            <div style={{ display: 'grid', gap: 6, maxHeight: 160, overflowY: 'auto' }}>
+              {uploadList.map((u) => (
+                <div
+                  key={u.hash}
+                  className="row"
+                  style={{ fontSize: 12, padding: '4px 6px', borderRadius: 6, background: 'var(--bg-sunken)', gap: 8 }}
+                >
+                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={u.title}>
+                    {u.title}
+                  </span>
+                  <span className="hint">{(u.size / 1048576).toFixed(1)} MB</span>
+                  <span
+                    className="badge"
+                    style={{
+                      color: u.status === 'failed' ? 'var(--danger)' : u.status === 'uploading' ? 'var(--accent)' : undefined,
+                    }}
+                    title={u.lastError}
+                  >
+                    {u.status === 'uploading' ? '上传中' : u.status === 'failed' ? `失败：${u.lastError || '网络错误'}` : '等待中'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <label className="check" style={{ marginTop: 14 }}>
           <input type="checkbox" checked={sync.autoSync} onChange={(e) => sync.set({ autoSync: e.target.checked })} />
@@ -1412,20 +1474,93 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
           )}
           <button
             className="btn danger"
-            disabled={busy}
+            disabled={busy || backingUp}
             onClick={async () => {
-              if (!confirm(`退出当前账号「@${sync.username}」？\n\n将先同步未保存改动，再清空本机缓存的文献、笔记与 API 配置，确保切换其他账号时不串文件（云端数据完整保留，重新登录即可恢复）。`)) return;
               setBusy(true);
               try {
+                const summary = await getPendingSyncSummary();
+                if (summary.hasUnsynced) {
+                  setLogoutGuard(summary);
+                  return;
+                }
+                if (!confirm(`退出当前账号「@${sync.username}」？\n\n云端数据已完整同步；退出后将清空本机缓存，重新登录即可恢复。`)) return;
                 await logoutAccount();
               } finally {
                 setBusy(false);
               }
             }}
           >
-            {busy ? '正在退出…' : '退出登录'}
+            {busy ? '正在检查/退出…' : '退出登录'}
           </button>
         </div>
+
+        {logoutGuard && (
+          <div className="error-box" style={{ marginTop: 12 }}>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>检测到仍有未同步到云端的内容，直接退出可能导致本机文件被清空并丢失：</div>
+            {logoutGuard.dirtyMetaCount > 0 && <div>• 未同步的题录 / 笔记 / 改动：{logoutGuard.dirtyMetaCount} 条</div>}
+            {logoutGuard.pendingUploads.length > 0 && (
+              <div>
+                • 尚未上传的 PDF 附件（{logoutGuard.pendingUploads.length} 个）：
+                {logoutGuard.pendingUploads.slice(0, 4).map((u) => `「${u.title}」`).join('、')}
+                {logoutGuard.pendingUploads.length > 4 ? ` 等` : ''}
+              </div>
+            )}
+            <div className="row" style={{ marginTop: 10, flexWrap: 'wrap', gap: 8 }}>
+              <button
+                className="btn sm primary"
+                disabled={busy || backingUp}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await logoutAccount({ flushTimeoutMs: 30_000 });
+                    setLogoutGuard(null);
+                  } catch (e) {
+                    if (e instanceof UnsyncedLogoutError) setLogoutGuard(e.summary);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                重试同步并退出
+              </button>
+              <button
+                className="btn sm"
+                disabled={busy || backingUp}
+                onClick={async () => {
+                  setBackingUp(true);
+                  try {
+                    const { exportLibrary } = await import('../library/backup');
+                    const blob = await exportLibrary();
+                    download(`paperbridge-backup-${new Date().toLocaleDateString('sv-SE')}.zip`, blob, 'application/zip');
+                  } finally {
+                    setBackingUp(false);
+                  }
+                }}
+              >
+                {backingUp ? '正在打包备份…' : '先导出本地备份 (.zip)'}
+              </button>
+              <button
+                className="btn sm danger"
+                disabled={busy || backingUp}
+                onClick={async () => {
+                  if (!confirm('确认放弃所有未上传到云端的修改与 PDF 附件并强制退出？此操作不可撤销。')) return;
+                  setBusy(true);
+                  try {
+                    await logoutAccount({ force: true });
+                    setLogoutGuard(null);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                放弃未上传数据并强制退出
+              </button>
+              <button className="btn sm ghost" disabled={busy || backingUp} onClick={() => setLogoutGuard(null)}>
+                取消
+              </button>
+            </div>
+          </div>
+        )}
       </>
     );
   }

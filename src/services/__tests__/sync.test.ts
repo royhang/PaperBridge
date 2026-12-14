@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, type DocRecord } from '../../db/db';
 import { useSettings } from '../../store/settings';
 import { emptyDirty, emptyTombstones, normalizeDirty, useSync } from '../../store/sync';
-import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, initAutoSync, loginAccount, logoutAccount, selectPrefetchCandidates, syncNow, triggerPdfPrefetch } from '../sync';
+import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, initAutoSync, loginAccount, logoutAccount, retryPendingUploads, selectPrefetchCandidates, syncNow, triggerPdfPrefetch, UnsyncedLogoutError } from '../sync';
 import { isNewerVersion } from '../update';
 
 describe('E2E sync encryption, account isolation, and update semver check', () => {
@@ -495,5 +495,110 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
       expect(sentComments).toEqual(['draft v1', 'local edit v2']);
     });
     expect(useSync.getState().dirty.notes.n1).toBeUndefined();
+  });
+
+  it('tracks failed PDF uploads in persistent queue, blocks unsafe logout, and clears after retry succeeds', async () => {
+    const now = Date.now();
+    const localHash = '1'.repeat(64);
+    const otherDeviceHash = '2'.repeat(64);
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
+
+    await db.docs.bulkPut([
+      {
+        id: 'd-local',
+        title: 'Local Paper With PDF',
+        fileName: 'local.pdf',
+        size: pdfBytes.byteLength,
+        pageCount: 1,
+        addedAt: now,
+        lastOpenedAt: 0,
+        lastPage: 0,
+        hash: localHash,
+        meta: { title: 'Local Paper With PDF', authors: [], type: 'article' },
+        metaSource: 'pdf',
+        tags: [],
+        collectionIds: [],
+        starred: false,
+        status: 'unread',
+        hasPdf: true,
+        updatedAt: now,
+      },
+      {
+        id: 'd-other-device',
+        title: 'Other Device Paper Without Local Blob',
+        fileName: 'remote.pdf',
+        size: 500,
+        pageCount: 1,
+        addedAt: now,
+        lastOpenedAt: 0,
+        lastPage: 0,
+        hash: otherDeviceHash,
+        meta: { title: 'Other Device Paper Without Local Blob', authors: [], type: 'article' },
+        metaSource: 'pdf',
+        tags: [],
+        collectionIds: [],
+        starred: false,
+        status: 'unread',
+        hasPdf: true,
+        updatedAt: now,
+      },
+    ]);
+    await db.blobs.put({ id: 'd-local', blob: new Blob([pdfBytes], { type: 'application/pdf' }) });
+
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'alice',
+      lastAccountKey: accountKey('https://sync.example.com', 'alice'),
+      token: 'tok-alice',
+      lastRevision: 1,
+    });
+
+    let allowPut = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/sync/merge')) {
+        return new Response(
+          JSON.stringify({
+            mode: 'unchanged',
+            revision: 1,
+            updatedAt: now,
+            missingBlobs: [localHash, otherDeviceHash],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/api/blobs/${localHash}`) && init?.method === 'PUT') {
+        if (!allowPut) {
+          return new Response(JSON.stringify({ error: '权限或配额异常' }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    await syncNow();
+
+    // Persistent queue ONLY tracks localHash (which has local blob), NEVER otherDeviceHash
+    await vi.waitFor(() => {
+      const item = useSync.getState().pendingUploads[localHash];
+      expect(item?.status).toBe('failed');
+      expect(item?.lastError).toContain('权限或配额异常');
+    });
+    expect(useSync.getState().pendingUploads[otherDeviceHash]).toBeUndefined();
+
+    // Non-forced logout MUST refuse and preserve local PDFs while upload is still pending/failing
+    await expect(logoutAccount({ flushTimeoutMs: 1200 })).rejects.toBeInstanceOf(UnsyncedLogoutError);
+    expect(await db.docs.count()).toBe(2);
+    expect(await db.blobs.get('d-local')).toBeDefined();
+
+    // Once upload recovers, manual retry clears the queue and safe logout succeeds
+    allowPut = true;
+    const allUploaded = await retryPendingUploads();
+    expect(allUploaded).toBe(true);
+    expect(useSync.getState().pendingUploads[localHash]).toBeUndefined();
+
+    await logoutAccount();
+    expect(await db.docs.count()).toBe(0);
+    expect(useSync.getState().token).toBe('');
   });
 });

@@ -4,7 +4,7 @@ import { hasWebCryptoSubtle } from '../lib/sha256';
 import { useLibrary } from '../store/library';
 import { useReader } from '../store/reader';
 import { normalizeChatSystem, useSettings, type Settings } from '../store/settings';
-import { emptyDirty, emptyTombstones, useSync, type DirtyMap, type PdfPrefetchMode, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
+import { emptyDirty, emptyTombstones, useSync, type BlobUploadItem, type DirtyMap, type PdfPrefetchMode, type SyncTable, type TombstoneMap, type TombstoneTable } from '../store/sync';
 import { useTabs } from '../store/tabs';
 
 const SYNCED_SETTING_KEYS = [
@@ -217,7 +217,6 @@ export async function clearLocalWorkspace(): Promise<void> {
   downloadListeners.clear();
   wakeBgWaiters();
   rerunQueued = false;
-  pendingMissingUploads.clear();
   inflightDownloads.clear();
 
   useTabs.getState().closeAll();
@@ -261,16 +260,65 @@ export async function clearLocalWorkspace(): Promise<void> {
   }
 }
 
+export interface PendingSyncSummary {
+  dirtyMetaCount: number;
+  pendingUploads: BlobUploadItem[];
+  failedUploads: BlobUploadItem[];
+  hasUnsynced: boolean;
+}
+
+export class UnsyncedLogoutError extends Error {
+  summary: PendingSyncSummary;
+
+  constructor(summary: PendingSyncSummary) {
+    super('仍有未同步到云端的文献修改或 PDF 附件');
+    this.name = 'UnsyncedLogoutError';
+    this.summary = summary;
+  }
+}
+
+function countDirtyMetaEntries(s = useSync.getState()): number {
+  const dirtyKeys = new Set<string>();
+  for (const [table, map] of Object.entries(s.dirty ?? {})) {
+    for (const id of Object.keys(map ?? {})) dirtyKeys.add(`${table}:${id}`);
+  }
+  const delKeys = new Set<string>();
+  for (const [table, map] of Object.entries(s.dirtyTombstones ?? {})) {
+    for (const id of Object.keys(map ?? {})) delKeys.add(`${table}:${id}`);
+  }
+  return dirtyKeys.size + delKeys.size + (s.dirtySettings || s.dirtySettingsSeq > 0 ? 1 : 0);
+}
+
+export async function getPendingSyncSummary(): Promise<PendingSyncSummary> {
+  const s = useSync.getState();
+  const dirtyMetaCount = countDirtyMetaEntries(s);
+  const docs = await db.docs.toArray();
+  const byHash = new Map<string, DocRecord>();
+  for (const d of docs) {
+    if (d.hasPdf && d.hash && !d.deletedAt) byHash.set(d.hash, d);
+  }
+  const uploads: BlobUploadItem[] = [];
+  for (const item of Object.values(s.pendingUploads ?? {})) {
+    if (!item?.hash) continue;
+    const d = byHash.get(item.hash);
+    if (!d) continue;
+    const blob = await db.blobs.get(d.id);
+    if (!blob) continue;
+    uploads.push({ ...item, docId: d.id, title: d.title || item.title, size: d.size || blob.blob.size });
+  }
+  const failedUploads = uploads.filter((u) => u.status === 'failed');
+  return {
+    dirtyMetaCount,
+    pendingUploads: uploads,
+    failedUploads,
+    hasUnsynced: dirtyMetaCount > 0 || uploads.length > 0,
+  };
+}
+
 function hasPendingLocalChanges(): boolean {
   const s = useSync.getState();
-  if (s.dirtySettings || s.dirtySettingsSeq > 0) return true;
-  for (const map of Object.values(s.dirty ?? {})) {
-    if (map && Object.keys(map).length > 0) return true;
-  }
-  for (const map of Object.values(s.dirtyTombstones ?? {})) {
-    if (map && Object.keys(map).length > 0) return true;
-  }
-  return false;
+  if (countDirtyMetaEntries(s) > 0) return true;
+  return Object.keys(s.pendingUploads ?? {}).length > 0;
 }
 
 export async function registerAccount(
@@ -305,7 +353,7 @@ export async function registerAccount(
     lastRevision: 0,
     lastSyncAt: 0,
     ...(switchingAccount || opts?.mergeLocal === false
-      ? { settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false }
+      ? { settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirtySeq: 0, dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false, dirtySettingsSeq: 0, pendingUploads: {} }
       : {}),
     lastError: '',
   });
@@ -346,7 +394,7 @@ export async function loginAccount(
     encKeyB64,
     lastRevision: sameAccount ? prev.lastRevision : 0,
     ...(shouldClear
-      ? { lastSyncAt: 0, settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false }
+      ? { lastSyncAt: 0, settingsUpdatedAt: 0, tombstones: emptyTombstones(), dirtySeq: 0, dirty: emptyDirty(), dirtyTombstones: emptyTombstones(), dirtySettings: false, dirtySettingsSeq: 0, pendingUploads: {} }
       : {}),
     lastError: '',
   });
@@ -354,14 +402,41 @@ export async function loginAccount(
   return res;
 }
 
-export async function logoutAccount() {
+export async function flushPendingSync(opts?: { timeoutMs?: number }): Promise<PendingSyncSummary> {
+  const timeoutMs = Math.max(1000, opts?.timeoutMs ?? 15_000);
+  const deadline = Date.now() + timeoutMs;
+  const withDeadline = async <T>(p: Promise<T>): Promise<T | null> => {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return null;
+    return Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), rem))]);
+  };
+
+  if (countDirtyMetaEntries() > 0) {
+    await withDeadline(syncNow());
+    if (countDirtyMetaEntries() > 0 && Date.now() < deadline) {
+      await withDeadline(syncNow());
+    }
+  }
+  const curUploads = Object.keys(useSync.getState().pendingUploads ?? {});
+  if (curUploads.length > 0 && Date.now() < deadline) {
+    await withDeadline(retryPendingUploads());
+  }
+  return getPendingSyncSummary();
+}
+
+export async function logoutAccount(opts?: { force?: boolean; flushTimeoutMs?: number }) {
   const { serverUrl, token } = useSync.getState();
-  // Best-effort flush of unsaved local edits to the current account before wiping local cache
-  if (serverUrl && token && hasPendingLocalChanges()) {
-    try {
-      await Promise.race([syncNow(), new Promise((r) => setTimeout(r, 4000))]);
-    } catch {
-      /* best-effort flush */
+  if (!opts?.force && serverUrl && token) {
+    let summary = await getPendingSyncSummary();
+    if (summary.hasUnsynced) {
+      try {
+        summary = await flushPendingSync({ timeoutMs: opts?.flushTimeoutMs ?? 15_000 });
+      } catch {
+        summary = await getPendingSyncSummary();
+      }
+      if (summary.hasUnsynced) {
+        throw new UnsyncedLogoutError(summary);
+      }
     }
   }
   if (serverUrl && token) {
@@ -462,7 +537,6 @@ let bgDownloadDocId: string | null = null;
 let bgPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
 const bgResumeWaiters: Array<() => void> = [];
 const downloadListeners = new Map<string, Set<(loaded: number, total: number) => void>>();
-const pendingMissingUploads = new Set<string>();
 const inflightDownloads = new Map<string, Promise<boolean>>();
 
 function wakeBgWaiters() {
@@ -609,104 +683,209 @@ export async function ensurePdfBlobDownloaded(docId: string, opts: PdfDownloadOp
   }
 }
 
-/** Upload missing blobs & run policy-controlled background PDF prefetch without starving foreground reads. */
-function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: boolean; skipDelay?: boolean } = {}) {
-  for (const h of missingUploads) pendingMissingUploads.add(h);
-  if (blobInFlight) return;
-  const st0 = useSync.getState();
-  if (!st0.serverUrl || !st0.token) return;
-  const epoch = syncSessionEpoch;
+async function enqueueLocalMissingUploads(missingHashes: string[]) {
+  const missingSet = new Set(missingHashes);
+  const st = useSync.getState();
+  const localDocs = await db.docs.toArray();
+  const docByHash = new Map<string, DocRecord>();
+  const dirtyDocs = new Set(Object.keys(st.dirty.docs ?? {}));
+  for (const d of localDocs) {
+    if (d.hasPdf && d.hash && !d.deletedAt) docByHash.set(d.hash, d);
+  }
 
-  blobInFlight = (async () => {
-    try {
-      const serverBase = normalizeServerUrl(useSync.getState().serverUrl);
-      const token = useSync.getState().token;
-      if (!serverBase || !token || epoch !== syncSessionEpoch) return;
-
-      const localDocs = await db.docs.toArray();
-      if (epoch !== syncSessionEpoch) return;
-      const docByHash = new Map<string, DocRecord>();
-      for (const d of localDocs) if (d.hasPdf && d.hash) docByHash.set(d.hash, d);
-
-      // 1. Upload missing blobs to server (yielding to active foreground paper opens)
-      const uploads = [...pendingMissingUploads];
-      pendingMissingUploads.clear();
-      for (let i = 0; i < uploads.length; i++) {
-        if (foregroundDownloads > 0) await waitForForegroundIdle();
-        if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
-        const h = uploads[i];
-        const d = docByHash.get(h);
-        if (!d) continue;
-        const b = await db.blobs.get(d.id);
-        if (!b || epoch !== syncSessionEpoch) continue;
-        useSync.getState().set({ blobProgress: `后台上传 PDF (${i + 1}/${uploads.length})…` });
-        try {
-          const upRes = await fetchWithTimeout(
-            `${serverBase}/api/blobs/${h}`,
-            { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/pdf' }, body: b.blob },
-            120_000,
-          );
-          if (!upRes.ok) console.warn('blob upload failed', h, upRes.status);
-        } catch (e) {
-          console.warn('blob upload error', h, e);
-        }
-      }
-
-      // 2. Policy-controlled background prefetch ('ondemand' | 'recent' | 'all')
-      const mode: PdfPrefetchMode = opts.forceAll ? 'all' : (useSync.getState().pdfPrefetchMode ?? 'ondemand');
-      const candidates = selectPrefetchCandidates(localDocs, mode);
-      const missingLocal: DocRecord[] = [];
-      for (const d of candidates) {
-        if (epoch !== syncSessionEpoch) return;
-        const exists = await db.blobs.get(d.id);
-        if (!exists) missingLocal.push(d);
-      }
-
-      if (missingLocal.length > 0 && !opts.skipDelay && !opts.forceAll) {
-        await new Promise<void>((resolve) => {
-          bgPrefetchTimer = setTimeout(() => {
-            bgPrefetchTimer = null;
-            resolve();
-          }, 3500);
-        });
-        if (epoch !== syncSessionEpoch) return;
-      }
-
-      for (let i = 0; i < missingLocal.length; i++) {
-        if (foregroundDownloads > 0) {
-          if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
-          await waitForForegroundIdle();
-        }
-        if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
-        if (!opts.forceAll && useSync.getState().pdfPrefetchMode === 'ondemand') return;
-
-        const d = missingLocal[i];
-        const ac = new AbortController();
-        bgDownloadAbort = ac;
-        bgDownloadDocId = d.id;
-        useSync.getState().set({ blobProgress: `后台预缓存 PDF (${i + 1}/${missingLocal.length})…` });
-        const ok = await ensurePdfBlobDownloaded(d.id, { priority: 'background', signal: ac.signal });
-        if (bgDownloadAbort === ac) {
-          bgDownloadAbort = null;
-          bgDownloadDocId = null;
-        }
-        // Preempted cleanly by a foreground open -> retry this item after foreground completes
-        if (!ok && ac.signal.aborted && epoch === syncSessionEpoch) i--;
-      }
-    } finally {
-      if (bgPrefetchTimer) {
-        clearTimeout(bgPrefetchTimer);
-        bgPrefetchTimer = null;
-      }
-      bgDownloadAbort = null;
-      bgDownloadDocId = null;
-      if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
-      blobInFlight = null;
-      if (pendingMissingUploads.size > 0 && useSync.getState().token && epoch === syncSessionEpoch) {
-        syncBlobsInBackground([]);
-      }
+  // Keep queued uploads only if server still misses them OR their doc hasn't finished merging yet.
+  const keep = new Set<string>();
+  for (const [hash, item] of Object.entries(st.pendingUploads ?? {})) {
+    const d = docByHash.get(hash);
+    if (!d) continue;
+    if (missingSet.has(hash) || dirtyDocs.has(d.id) || dirtyDocs.has(item.docId)) {
+      keep.add(hash);
     }
+  }
+  useSync.getState().pruneUploads(keep);
+
+  // Only enqueue hashes whose PDF blob actually resides on THIS device.
+  const toEnqueue: Array<{ hash: string; docId: string; title: string; size: number }> = [];
+  for (const hash of missingHashes) {
+    const d = docByHash.get(hash);
+    if (!d) continue;
+    const blob = await db.blobs.get(d.id);
+    if (!blob) continue;
+    toEnqueue.push({ hash, docId: d.id, title: d.title || d.fileName || d.id, size: d.size || blob.blob.size });
+  }
+  if (toEnqueue.length) useSync.getState().enqueueUploads(toEnqueue);
+}
+
+async function uploadBlobWithRetry(serverBase: string, token: string, hash: string, blob: Blob, signalEpoch: number): Promise<{ ok: true } | { ok: false; error: string }> {
+  const backoffMs = [1500, 3500];
+  for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+    if (!useSync.getState().token || signalEpoch !== syncSessionEpoch) {
+      return { ok: false, error: '已退出或切换账号' };
+    }
+    try {
+      const upRes = await fetchWithTimeout(
+        `${serverBase}/api/blobs/${hash}`,
+        { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/pdf' }, body: blob },
+        120_000,
+      );
+      if (upRes.ok) return { ok: true };
+      const text = await upRes.text().catch(() => '');
+      let msg = `HTTP ${upRes.status}`;
+      try {
+        const parsed = text ? (JSON.parse(text) as { error?: unknown }) : {};
+        if (typeof parsed.error === 'string' && parsed.error) msg = parsed.error;
+      } catch {
+        /* non-json error */
+      }
+      // Permanent client/auth/quota errors shouldn't immediately burn retries.
+      if (upRes.status >= 400 && upRes.status < 500 && upRes.status !== 408 && upRes.status !== 429) {
+        return { ok: false, error: msg };
+      }
+      if (attempt === backoffMs.length) return { ok: false, error: msg };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (attempt === backoffMs.length) return { ok: false, error: msg };
+    }
+    await new Promise((r) => setTimeout(r, backoffMs[attempt]));
+  }
+  return { ok: false, error: '上传失败' };
+}
+
+/** Upload missing blobs via persistent queue & run policy-controlled background PDF prefetch without starving foreground reads. */
+function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: boolean; skipDelay?: boolean; retryFailed?: boolean } = {}) {
+  void (async () => {
+    if (missingUploads.length > 0) {
+      await enqueueLocalMissingUploads(missingUploads);
+    }
+    if (blobInFlight) return;
+    const st0 = useSync.getState();
+    if (!st0.serverUrl || !st0.token) return;
+    const epoch = syncSessionEpoch;
+
+    blobInFlight = (async () => {
+      try {
+        const serverBase = normalizeServerUrl(useSync.getState().serverUrl);
+        const token = useSync.getState().token;
+        if (!serverBase || !token || epoch !== syncSessionEpoch) return;
+
+        const localDocs = await db.docs.toArray();
+        if (epoch !== syncSessionEpoch) return;
+        const docByHash = new Map<string, DocRecord>();
+        for (const d of localDocs) if (d.hasPdf && d.hash && !d.deletedAt) docByHash.set(d.hash, d);
+
+        // 1. Upload queued blobs cleanly, retaining failures for automatic/manual retry
+        const now = Date.now();
+        const pendingMap = useSync.getState().pendingUploads ?? {};
+        const uploads = Object.values(pendingMap).filter(
+          (item) => item.status === 'queued' || (item.status === 'failed' && (opts.retryFailed || (item.nextRetryAt ?? 0) <= now)),
+        );
+        for (let i = 0; i < uploads.length; i++) {
+          if (foregroundDownloads > 0) await waitForForegroundIdle();
+          if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
+          const item = uploads[i];
+          const d = docByHash.get(item.hash);
+          if (!d) {
+            useSync.getState().removeUpload(item.hash);
+            continue;
+          }
+          const b = await db.blobs.get(d.id);
+          if (!b || epoch !== syncSessionEpoch) {
+            if (!b) useSync.getState().removeUpload(item.hash);
+            continue;
+          }
+          useSync.getState().updateUpload(item.hash, { status: 'uploading', lastError: undefined });
+          useSync.getState().set({
+            blobProgress: `上传附件 (${i + 1}/${uploads.length})：${(d.title || item.title).slice(0, 18)}…`,
+          });
+          const res = await uploadBlobWithRetry(serverBase, token, item.hash, b.blob, epoch);
+          if (epoch !== syncSessionEpoch) return;
+          if (res.ok) {
+            useSync.getState().removeUpload(item.hash);
+          } else {
+            const latest = useSync.getState().pendingUploads[item.hash];
+            const attempts = (latest?.attempts ?? item.attempts) + 1;
+            const retryDelay = Math.min(60_000, 5_000 * 2 ** Math.min(4, attempts - 1));
+            useSync.getState().updateUpload(item.hash, {
+              status: 'failed',
+              attempts,
+              lastError: res.error,
+              nextRetryAt: Date.now() + retryDelay,
+            });
+            console.warn('blob upload failed', item.hash, res.error);
+          }
+        }
+
+        // 2. Policy-controlled background prefetch ('ondemand' | 'recent' | 'all')
+        const mode: PdfPrefetchMode = opts.forceAll ? 'all' : (useSync.getState().pdfPrefetchMode ?? 'ondemand');
+        const candidates = selectPrefetchCandidates(localDocs, mode);
+        const missingLocal: DocRecord[] = [];
+        for (const d of candidates) {
+          if (epoch !== syncSessionEpoch) return;
+          const exists = await db.blobs.get(d.id);
+          if (!exists) missingLocal.push(d);
+        }
+
+        if (missingLocal.length > 0 && !opts.skipDelay && !opts.forceAll) {
+          await new Promise<void>((resolve) => {
+            bgPrefetchTimer = setTimeout(() => {
+              bgPrefetchTimer = null;
+              resolve();
+            }, 3500);
+          });
+          if (epoch !== syncSessionEpoch) return;
+        }
+
+        for (let i = 0; i < missingLocal.length; i++) {
+          if (foregroundDownloads > 0) {
+            if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
+            await waitForForegroundIdle();
+          }
+          if (!useSync.getState().token || epoch !== syncSessionEpoch) return;
+          if (!opts.forceAll && useSync.getState().pdfPrefetchMode === 'ondemand') return;
+
+          const d = missingLocal[i];
+          const ac = new AbortController();
+          bgDownloadAbort = ac;
+          bgDownloadDocId = d.id;
+          useSync.getState().set({ blobProgress: `后台预缓存 PDF (${i + 1}/${missingLocal.length})…` });
+          const ok = await ensurePdfBlobDownloaded(d.id, { priority: 'background', signal: ac.signal });
+          if (bgDownloadAbort === ac) {
+            bgDownloadAbort = null;
+            bgDownloadDocId = null;
+          }
+          // Preempted cleanly by a foreground open -> retry this item after foreground completes
+          if (!ok && ac.signal.aborted && epoch === syncSessionEpoch) i--;
+        }
+      } finally {
+        if (bgPrefetchTimer) {
+          clearTimeout(bgPrefetchTimer);
+          bgPrefetchTimer = null;
+        }
+        bgDownloadAbort = null;
+        bgDownloadDocId = null;
+        if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
+        blobInFlight = null;
+        const stillQueued = Object.values(useSync.getState().pendingUploads ?? {}).some((u) => u.status === 'queued');
+        if (stillQueued && useSync.getState().token && epoch === syncSessionEpoch) {
+          syncBlobsInBackground([]);
+        }
+      }
+    })();
   })();
+}
+
+/** Manually retry all queued/failed PDF uploads and resolve true when the upload queue is empty. */
+export async function retryPendingUploads(): Promise<boolean> {
+  useSync.getState().resetFailedUploads();
+  const st = useSync.getState();
+  if (!st.serverUrl || !st.token) return Object.keys(st.pendingUploads ?? {}).length === 0;
+  // Wait for enqueue microtask + active blobInFlight chain
+  syncBlobsInBackground([], { retryFailed: true, skipDelay: true });
+  await new Promise((r) => setTimeout(r, 0));
+  while (blobInFlight) {
+    await blobInFlight;
+  }
+  return Object.keys(useSync.getState().pendingUploads ?? {}).length === 0;
 }
 
 /** Manually trigger PDF background prefetch (used when changing prefetch mode or caching the full library). */
@@ -961,11 +1140,42 @@ export function initAutoSync() {
       if (suppressHooks) return;
       const id = String(primKey ?? (obj as { id?: string })?.id ?? '');
       if (id) useSync.getState().markDirty(name, id);
+      if (name === 'docs' && useSync.getState().token) {
+        const d = obj as Partial<DocRecord> | undefined;
+        if (d?.hasPdf && d.hash && !d.deletedAt && id) {
+          const hash = d.hash;
+          const title = d.title || d.fileName || id;
+          const size = d.size || 0;
+          queueMicrotask(() => {
+            void db.blobs.get(id).then((b) => {
+              if (b && useSync.getState().token) {
+                useSync.getState().enqueueUploads([{ hash, docId: id, title, size: size || b.blob.size }]);
+              }
+            });
+          });
+        }
+      }
       scheduleAutoSync(2000);
     });
-    tbl.hook('updating', (mods, primKey) => {
+    tbl.hook('updating', (mods, primKey, obj) => {
       if (suppressHooks) return;
       useSync.getState().markDirty(name, String(primKey));
+      if (name === 'docs' && useSync.getState().token) {
+        const next = { ...(obj as Partial<DocRecord>), ...(mods as Partial<DocRecord>) };
+        const id = String(primKey);
+        if (next.hasPdf && next.hash && !next.deletedAt) {
+          const hash = next.hash;
+          const title = next.title || next.fileName || id;
+          const size = next.size || 0;
+          queueMicrotask(() => {
+            void db.blobs.get(id).then((b) => {
+              if (b && useSync.getState().token) {
+                useSync.getState().enqueueUploads([{ hash, docId: id, title, size: size || b.blob.size }]);
+              }
+            });
+          });
+        }
+      }
       scheduleAutoSync(2500);
       if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
         return { updatedAt: Date.now() };
@@ -1006,7 +1216,10 @@ export function initAutoSync() {
   if (typeof window !== 'undefined') {
     window.addEventListener('online', () => {
       const s = useSync.getState();
-      if (s.token && s.autoSync) void syncNow();
+      if (s.token && s.autoSync) {
+        void syncNow();
+        if (Object.keys(s.pendingUploads ?? {}).length > 0) void retryPendingUploads();
+      }
     });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {

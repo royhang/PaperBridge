@@ -8,6 +8,18 @@ export type PdfPrefetchMode = 'ondemand' | 'recent' | 'all';
 export type TombstoneMap = Record<TombstoneTable, Record<string, number>>;
 export type DirtyMap = Record<SyncTable, Record<string, number>>;
 
+export interface BlobUploadItem {
+  hash: string;
+  docId: string;
+  title: string;
+  size: number;
+  status: 'queued' | 'uploading' | 'failed';
+  attempts: number;
+  lastError?: string;
+  addedAt: number;
+  nextRetryAt?: number;
+}
+
 export function emptyTombstones(): TombstoneMap {
   return { docs: {}, collections: {}, notes: {}, inks: {}, glossary: {}, chats: {} };
 }
@@ -77,6 +89,8 @@ export interface SyncStore {
   dirtyTombstones: TombstoneMap;
   dirtySettings: boolean;
   dirtySettingsSeq: number;
+  /** Persistent queue of PDF attachments waiting to finish uploading to the sync server. */
+  pendingUploads: Record<string, BlobUploadItem>;
 
   // Ephemeral runtime state
   status: 'idle' | 'syncing' | 'ok' | 'error';
@@ -89,6 +103,11 @@ export interface SyncStore {
   markSettingsDirty: (updatedAt?: number) => void;
   clearDirty: (sent: DirtyMap, sentDeletes: TombstoneMap, sentSettingsSeq: number) => void;
   recordDelete: (table: TombstoneTable, id: string, at?: number) => void;
+  enqueueUploads: (items: Array<{ hash: string; docId: string; title: string; size: number }>) => void;
+  updateUpload: (hash: string, patch: Partial<BlobUploadItem>) => void;
+  removeUpload: (hash: string) => void;
+  pruneUploads: (keepHashes: Set<string>) => void;
+  resetFailedUploads: () => void;
   clearAuth: () => void;
 }
 
@@ -112,6 +131,7 @@ export const useSync = create<SyncStore>()(
       dirtyTombstones: emptyTombstones(),
       dirtySettings: false,
       dirtySettingsSeq: 0,
+      pendingUploads: {},
 
       status: 'idle',
       progress: '',
@@ -182,6 +202,70 @@ export const useSync = create<SyncStore>()(
             [table]: { ...s.dirtyTombstones[table], [id]: Math.max(s.dirtyTombstones[table][id] ?? 0, at) },
           },
         })),
+      enqueueUploads: (items) =>
+        set((s) => {
+          if (!items.length) return s;
+          const next = { ...s.pendingUploads };
+          let changed = false;
+          const now = Date.now();
+          for (const item of items) {
+            if (!item.hash) continue;
+            const cur = next[item.hash];
+            if (!cur) {
+              next[item.hash] = {
+                hash: item.hash,
+                docId: item.docId,
+                title: item.title,
+                size: item.size,
+                status: 'queued',
+                attempts: 0,
+                addedAt: now,
+              };
+              changed = true;
+            } else if (cur.docId !== item.docId || cur.title !== item.title || cur.size !== item.size) {
+              next[item.hash] = { ...cur, docId: item.docId, title: item.title, size: item.size };
+              changed = true;
+            }
+          }
+          return changed ? { pendingUploads: next } : s;
+        }),
+      updateUpload: (hash, patch) =>
+        set((s) => {
+          const cur = s.pendingUploads[hash];
+          if (!cur) return s;
+          return { pendingUploads: { ...s.pendingUploads, [hash]: { ...cur, ...patch } } };
+        }),
+      removeUpload: (hash) =>
+        set((s) => {
+          if (!(hash in s.pendingUploads)) return s;
+          const next = { ...s.pendingUploads };
+          delete next[hash];
+          return { pendingUploads: next };
+        }),
+      pruneUploads: (keepHashes) =>
+        set((s) => {
+          const next: Record<string, BlobUploadItem> = {};
+          let changed = false;
+          for (const [hash, item] of Object.entries(s.pendingUploads)) {
+            if (keepHashes.has(hash)) next[hash] = item;
+            else changed = true;
+          }
+          return changed ? { pendingUploads: next } : s;
+        }),
+      resetFailedUploads: () =>
+        set((s) => {
+          const next: Record<string, BlobUploadItem> = {};
+          let changed = false;
+          for (const [hash, item] of Object.entries(s.pendingUploads)) {
+            if (item.status === 'failed' || item.nextRetryAt) {
+              next[hash] = { ...item, status: 'queued', nextRetryAt: undefined, lastError: undefined };
+              changed = true;
+            } else {
+              next[hash] = item;
+            }
+          }
+          return changed ? { pendingUploads: next } : s;
+        }),
       clearAuth: () =>
         set({
           username: '',
@@ -197,6 +281,7 @@ export const useSync = create<SyncStore>()(
           dirtyTombstones: emptyTombstones(),
           dirtySettings: false,
           dirtySettingsSeq: 0,
+          pendingUploads: {},
           status: 'idle',
           progress: '',
           blobProgress: '',
@@ -223,6 +308,7 @@ export const useSync = create<SyncStore>()(
         dirtyTombstones: s.dirtyTombstones,
         dirtySettings: s.dirtySettings,
         dirtySettingsSeq: s.dirtySettingsSeq,
+        pendingUploads: s.pendingUploads,
       }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
@@ -240,6 +326,17 @@ export const useSync = create<SyncStore>()(
           patch.dirtySettingsSeq = Math.max(1, state.dirtySeq || 0);
           patch.dirtySeq = Math.max(state.dirtySeq || 0, patch.dirtySettingsSeq);
         }
+        const resetUploads: Record<string, BlobUploadItem> = {};
+        let uploadsChanged = false;
+        for (const [hash, item] of Object.entries(state.pendingUploads ?? {})) {
+          if (item && item.status === 'uploading') {
+            resetUploads[hash] = { ...item, status: 'queued' };
+            uploadsChanged = true;
+          } else if (item) {
+            resetUploads[hash] = item;
+          }
+        }
+        if (uploadsChanged) patch.pendingUploads = resetUploads;
         if (Object.keys(patch).length) state.set(patch);
       },
       merge: (persisted, current) => {
@@ -253,6 +350,12 @@ export const useSync = create<SyncStore>()(
         }
         const dirtySettingsSeq = Number(p.dirtySettingsSeq ?? 0) || (p.dirtySettings ? Math.max(1, maxSeq) : 0);
         if (dirtySettingsSeq > maxSeq) maxSeq = dirtySettingsSeq;
+        const pendingUploads: Record<string, BlobUploadItem> = {};
+        for (const [hash, item] of Object.entries(p.pendingUploads ?? {})) {
+          if (item && typeof item.hash === 'string') {
+            pendingUploads[hash] = item.status === 'uploading' ? { ...item, status: 'queued' } : item;
+          }
+        }
         return {
           ...current,
           ...p,
@@ -262,6 +365,7 @@ export const useSync = create<SyncStore>()(
           dirtyTombstones: { ...emptyTombstones(), ...(p.dirtyTombstones ?? {}) },
           dirtySettingsSeq,
           dirtySettings: dirtySettingsSeq > 0,
+          pendingUploads,
         };
       },
     },

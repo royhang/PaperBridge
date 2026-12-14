@@ -47,6 +47,7 @@ export function TabBar() {
   const syncStatus = useSync((s) => s.status);
   const syncProgress = useSync((s) => s.progress);
   const blobProgress = useSync((s) => s.blobProgress);
+  const pendingUploads = useSync((s) => s.pendingUploads);
   const syncErr = useSync((s) => s.lastError);
   const lastSyncAt = useSync((s) => s.lastSyncAt);
   const webUpdateReady = usePwaInstall((s) => s.webUpdateReady);
@@ -65,6 +66,10 @@ export function TabBar() {
     if (!desktop()) return;
     void checkForUpdates().then((info) => info?.hasUpdate && setUpdateInfo(info)).catch(() => {});
   }, []);
+
+  const uploadList = useMemo(() => Object.values(pendingUploads ?? {}), [pendingUploads]);
+  const failedUploadCount = useMemo(() => uploadList.filter((u) => u.status === 'failed').length, [uploadList]);
+  const pendingUploadCount = uploadList.length;
 
   const docMap = useMemo(() => {
     const m = new Map<string, DocRecord>();
@@ -311,18 +316,30 @@ export function TabBar() {
           </button>
         )}
         <button
-          className={`sync-pill${syncStatus === 'error' ? ' err' : syncToken ? ' on' : ''}`}
+          className={`sync-pill${
+            syncStatus === 'error' || failedUploadCount > 0
+              ? ' err'
+              : syncToken && (syncStatus === 'syncing' || pendingUploadCount > 0)
+                ? ' busy'
+                : syncToken
+                  ? ' on'
+                  : ''
+          }`}
           title={
             syncToken
               ? syncStatus === 'syncing'
-                ? syncProgress || '正在同步…'
+                ? syncProgress || '正在同步题录与笔记…'
                 : syncStatus === 'error'
                   ? `同步失败：${syncErr}（点击查看）`
-                  : `已登录 @${syncUser}${blobProgress ? ` · ${blobProgress}` : ''}${lastSyncAt ? ` · 上次同步 ${new Date(lastSyncAt).toLocaleTimeString()}` : ''}（点击立即同步，右键打开同步设置）`
+                  : failedUploadCount > 0
+                    ? `题录已同步，但有 ${failedUploadCount} 个 PDF 上传失败（点击打开同步设置重试）`
+                    : pendingUploadCount > 0
+                      ? `题录已同步 · ${blobProgress || `正在上传 ${pendingUploadCount} 个 PDF 附件…`}（点击查看）`
+                      : `已登录 @${syncUser} · 题录与附件已全部同步${lastSyncAt ? ` · 上次同步 ${new Date(lastSyncAt).toLocaleTimeString()}` : ''}（点击立即同步，右键打开同步设置）`
               : '未登录（仅本地模式）：文献与笔记仅保存在本机浏览器，不占用服务器存储与中转代理；点击登录云同步'
           }
           onClick={() => {
-            if (!syncToken || syncStatus === 'error') openSettings('sync');
+            if (!syncToken || syncStatus === 'error' || pendingUploadCount > 0) openSettings('sync');
             else void syncNow();
           }}
           onContextMenu={(e) => {
@@ -330,8 +347,22 @@ export function TabBar() {
             openSettings('sync');
           }}
         >
-          {syncStatus === 'syncing' ? <span className="spinner wtab-spin" /> : <Icon name="cloud" size={14} />}
-          <span className="hide-sm">{syncToken ? (syncStatus === 'syncing' ? '同步中' : `@${syncUser}`) : '未登录·本地'}</span>
+          {syncStatus === 'syncing' || (pendingUploadCount > 0 && failedUploadCount === 0) ? (
+            <span className="spinner wtab-spin" />
+          ) : (
+            <Icon name="cloud" size={14} />
+          )}
+          <span className="hide-sm">
+            {syncToken
+              ? syncStatus === 'syncing'
+                ? '同步中'
+                : failedUploadCount > 0
+                  ? `${failedUploadCount} 个PDF未传`
+                  : pendingUploadCount > 0
+                    ? `上传中(${pendingUploadCount})`
+                    : `@${syncUser}`
+              : '未登录·本地'}
+          </span>
         </button>
         {tabs.length > 0 && (
           <div className="tabbar-menu-wrap" ref={menuRef}>
