@@ -263,9 +263,9 @@ export async function clearLocalWorkspace(): Promise<void> {
 
 function hasPendingLocalChanges(): boolean {
   const s = useSync.getState();
-  if (s.dirtySettings) return true;
-  for (const list of Object.values(s.dirty ?? {})) {
-    if (list?.length) return true;
+  if (s.dirtySettings || s.dirtySettingsSeq > 0) return true;
+  for (const map of Object.values(s.dirty ?? {})) {
+    if (map && Object.keys(map).length > 0) return true;
   }
   for (const map of Object.values(s.dirtyTombstones ?? {})) {
     if (map && Object.keys(map).length > 0) return true;
@@ -402,13 +402,13 @@ function indexBy<T>(arr: T[], keyOf: (x: T) => string): Record<string, T> {
 
 function cloneDirty(d: DirtyMap): DirtyMap {
   return {
-    docs: [...(d.docs ?? [])],
-    collections: [...(d.collections ?? [])],
-    notes: [...(d.notes ?? [])],
-    inks: [...(d.inks ?? [])],
-    glossary: [...(d.glossary ?? [])],
-    chats: [...(d.chats ?? [])],
-    translations: [...(d.translations ?? [])],
+    docs: { ...(d.docs ?? {}) },
+    collections: { ...(d.collections ?? {}) },
+    notes: { ...(d.notes ?? {}) },
+    inks: { ...(d.inks ?? {}) },
+    glossary: { ...(d.glossary ?? {}) },
+    chats: { ...(d.chats ?? {}) },
+    translations: { ...(d.translations ?? {}) },
   };
 }
 
@@ -728,19 +728,19 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
     const useDelta = !opts?.full && sync.lastRevision > 0;
     const dirtySnap = cloneDirty(sync.dirty);
     const delSnap = cloneTombstones(useDelta ? sync.dirtyTombstones : sync.tombstones);
-    const settingsDirtySnap = sync.dirtySettings;
+    const settingsDirtySeqSnap = sync.dirtySettingsSeq || (sync.dirtySettings ? 1 : 0);
 
     sync.set({ status: 'syncing', progress: useDelta ? '增量同步…' : '同步数据…', lastError: '' });
     try {
       const [docs, collections, notes, inks, glossary, chats, translations] = useDelta
         ? await Promise.all([
-            loadDeltaRecords(dirtySnap.docs, (k) => db.docs.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.collections, (k) => db.collections.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.notes, (k) => db.notes.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.inks, (k) => db.inks.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.glossary, (k) => db.glossary.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.chats, (k) => db.chats.bulkGet(k)),
-            loadDeltaRecords(dirtySnap.translations, (k) => db.translations.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.docs), (k) => db.docs.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.collections), (k) => db.collections.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.notes), (k) => db.notes.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.inks), (k) => db.inks.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.glossary), (k) => db.glossary.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.chats), (k) => db.chats.bulkGet(k)),
+            loadDeltaRecords(Object.keys(dirtySnap.translations), (k) => db.translations.bulkGet(k)),
           ])
         : await Promise.all([
             db.docs.toArray(),
@@ -753,7 +753,7 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
           ]);
 
       let settingsPayload: { updatedAt: number; encrypted: string } | undefined;
-      if (sync.syncSettings && sync.encKeyB64 && (!useDelta || settingsDirtySnap)) {
+      if (sync.syncSettings && sync.encKeyB64 && (!useDelta || settingsDirtySeqSnap > 0)) {
         const curSettings = useSettings.getState();
         const updatedAt = sync.settingsUpdatedAt || (curSettings.providers.length > 0 ? 1 : 0);
         if (updatedAt > 0) {
@@ -789,9 +789,12 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       // Discard response if the user logged out or switched accounts while this request was in flight
       if (epoch !== syncSessionEpoch) return false;
 
-      // Clear only the dirty keys we actually sent (preserving edits made while in-flight)
-      useSync.getState().clearDirty(dirtySnap, delSnap, !!settingsPayload);
+      // Clear only the dirty generation sequences we actually sent (preserving edits made while in-flight)
+      useSync.getState().clearDirty(dirtySnap, delSnap, settingsPayload ? settingsDirtySeqSnap : 0);
       applyProxyHint(normalizeServerUrl(sync.serverUrl), res.proxy);
+      const postSync = useSync.getState();
+      const stillDirty = postSync.dirty;
+      const stillDel = postSync.dirtyTombstones;
 
       const remote = res.state;
       if (res.mode !== 'unchanged' && remote) {
@@ -799,13 +802,20 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
         suppressHooks = true;
         try {
           const del = { ...emptyTombstones(), ...(remote.deleted ?? {}) };
-          const rDocs = Object.values(remote.docs ?? {});
-          const rCols = Object.values(remote.collections ?? {});
-          const rNotes = Object.values(remote.notes ?? {});
-          const rInks = Object.values(remote.inks ?? {});
-          const rGlos = Object.values(remote.glossary ?? {});
-          const rChats = Object.values(remote.chats ?? {});
-          const rTrans = Object.values(remote.translations ?? {});
+          const keepRemote = <T>(list: T[], table: SyncTable, keyOf: (x: T) => string) =>
+            list.filter((item) => {
+              const k = keyOf(item);
+              if (stillDirty[table]?.[k]) return false;
+              if (table !== 'translations' && stillDel[table]?.[k]) return false;
+              return true;
+            });
+          const rDocs = keepRemote(Object.values(remote.docs ?? {}), 'docs', (d) => d.id);
+          const rCols = keepRemote(Object.values(remote.collections ?? {}), 'collections', (c) => c.id);
+          const rNotes = keepRemote(Object.values(remote.notes ?? {}), 'notes', (n) => n.id);
+          const rInks = keepRemote(Object.values(remote.inks ?? {}), 'inks', (s) => s.id);
+          const rGlos = keepRemote(Object.values(remote.glossary ?? {}), 'glossary', (g) => g.id);
+          const rChats = keepRemote(Object.values(remote.chats ?? {}), 'chats', (c) => c.id);
+          const rTrans = keepRemote(Object.values(remote.translations ?? {}), 'translations', (t) => t.key);
           const hasDeletes =
             Object.keys(del.docs).length > 0 ||
             Object.keys(del.collections).length > 0 ||
@@ -818,16 +828,16 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
           if (hasDeletes || hasPuts) {
             await db.transaction('rw', [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations], async () => {
               for (const id of Object.keys(del.docs ?? {})) {
-                if (!remote.docs?.[id]) {
+                if (!remote.docs?.[id] && !stillDirty.docs?.[id]) {
                   await db.docs.delete(id);
                   await db.blobs.delete(id);
                 }
               }
-              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id]) await db.collections.delete(id);
-              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id]) await db.notes.delete(id);
-              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id]) await db.inks.delete(id);
-              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id]) await db.glossary.delete(id);
-              for (const id of Object.keys(del.chats ?? {})) if (!remote.chats?.[id]) await db.chats.delete(id);
+              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && !stillDirty.collections?.[id]) await db.collections.delete(id);
+              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && !stillDirty.notes?.[id]) await db.notes.delete(id);
+              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && !stillDirty.inks?.[id]) await db.inks.delete(id);
+              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && !stillDirty.glossary?.[id]) await db.glossary.delete(id);
+              for (const id of Object.keys(del.chats ?? {})) if (!remote.chats?.[id] && !stillDirty.chats?.[id]) await db.chats.delete(id);
 
               if (rDocs.length) await db.docs.bulkPut(rDocs);
               if (rCols.length) await db.collections.bulkPut(rCols);
@@ -844,8 +854,8 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
             }
           }
 
-          // Apply E2E-decrypted remote settings if newer
-          if (sync.syncSettings && sync.encKeyB64 && remote.settings?.encrypted) {
+          // Apply E2E-decrypted remote settings if newer (unless edited locally while request was in flight)
+          if (sync.syncSettings && sync.encKeyB64 && remote.settings?.encrypted && !postSync.dirtySettings && !postSync.dirtySettingsSeq) {
             const localTs = useSync.getState().settingsUpdatedAt;
             if (remote.settings.updatedAt > localTs) {
               const dec = await decryptPayload<Partial<SyncedSettings>>(remote.settings.encrypted, sync.encKeyB64);
@@ -861,6 +871,10 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
         } finally {
           suppressHooks = false;
         }
+      }
+
+      if (hasPendingLocalChanges()) {
+        rerunQueued = true;
       }
 
       const nextTombstones =
@@ -949,10 +963,13 @@ export function initAutoSync() {
       if (id) useSync.getState().markDirty(name, id);
       scheduleAutoSync(2000);
     });
-    tbl.hook('updating', (_mods, primKey) => {
+    tbl.hook('updating', (mods, primKey) => {
       if (suppressHooks) return;
       useSync.getState().markDirty(name, String(primKey));
       scheduleAutoSync(2500);
+      if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
+        return { updatedAt: Date.now() };
+      }
     });
   }
   db.translations.hook('creating', (primKey, obj) => {
@@ -961,10 +978,13 @@ export function initAutoSync() {
     if (key) useSync.getState().markDirty('translations', key);
     scheduleAutoSync(5000);
   });
-  db.translations.hook('updating', (_mods, primKey) => {
+  db.translations.hook('updating', (mods, primKey) => {
     if (suppressHooks) return;
     useSync.getState().markDirty('translations', String(primKey));
     scheduleAutoSync(5000);
+    if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
+      return { updatedAt: Date.now() };
+    }
   });
 
   // Track local settings edits for E2E settings sync
@@ -972,7 +992,7 @@ export function initAutoSync() {
     if (suppressHooks) return;
     const changed = SYNCED_SETTING_KEYS.some((k) => JSON.stringify(cur[k]) !== JSON.stringify(prev[k]));
     if (changed) {
-      useSync.getState().set({ settingsUpdatedAt: Date.now(), dirtySettings: true });
+      useSync.getState().markSettingsDirty(Date.now());
       scheduleAutoSync(2500);
     }
   });

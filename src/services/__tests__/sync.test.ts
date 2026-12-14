@@ -2,8 +2,8 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, type DocRecord } from '../../db/db';
 import { useSettings } from '../../store/settings';
-import { emptyDirty, emptyTombstones, useSync } from '../../store/sync';
-import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, loginAccount, logoutAccount, selectPrefetchCandidates, triggerPdfPrefetch } from '../sync';
+import { emptyDirty, emptyTombstones, normalizeDirty, useSync } from '../../store/sync';
+import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, initAutoSync, loginAccount, logoutAccount, selectPrefetchCandidates, syncNow, triggerPdfPrefetch } from '../sync';
 import { isNewerVersion } from '../update';
 
 describe('E2E sync encryption, account isolation, and update semver check', () => {
@@ -384,5 +384,116 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     await vi.waitFor(async () => {
       expect(await db.blobs.get('doc-bg')).toBeDefined();
     });
+  });
+
+  it('normalizes legacy string[] dirty lists into generation-numbered maps', () => {
+    const migrated = normalizeDirty({ docs: ['d1', 'd2'], notes: ['n1'], glossary: { g1: 4 } });
+    expect(migrated.docs).toEqual({ d1: 1, d2: 1 });
+    expect(migrated.notes).toEqual({ n1: 1 });
+    expect(migrated.glossary).toEqual({ g1: 4 });
+    expect(migrated.chats).toEqual({});
+  });
+
+  it('preserves in-flight edits made while syncNow() is awaiting server response and avoids overwriting with stale remote state', async () => {
+    initAutoSync();
+    const now = Date.now();
+    await db.notes.add({
+      id: 'n1',
+      docId: 'd1',
+      pageIndex: 0,
+      rects: [],
+      quote: 'hello',
+      color: 'yellow',
+      comment: 'draft v1',
+      createdAt: now,
+      updatedAt: now,
+    });
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'alice',
+      lastAccountKey: accountKey('https://sync.example.com', 'alice'),
+      token: 'tok-alice',
+      lastRevision: 1,
+      dirty: { ...emptyDirty(), notes: { n1: 1 } },
+      dirtySeq: 1,
+    });
+
+    const sentComments: string[] = [];
+    let releaseFirstSync!: () => void;
+    const firstSyncInFlight = new Promise<void>((r) => {
+      releaseFirstSync = r;
+    });
+    let syncCall = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/api/sync/merge')) return new Response('{}', { status: 200 });
+      syncCall++;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { notes?: Record<string, { comment?: string }> };
+      sentComments.push(body.notes?.n1?.comment ?? '');
+      if (syncCall === 1) {
+        await firstSyncInFlight;
+        // Remote echoes stale v1 alongside other remote changes
+        return new Response(
+          JSON.stringify({
+            mode: 'delta',
+            revision: 2,
+            updatedAt: now + 10,
+            missingBlobs: [],
+            state: {
+              revision: 2,
+              updatedAt: now + 10,
+              docs: {},
+              collections: {},
+              notes: {
+                n1: {
+                  id: 'n1',
+                  docId: 'd1',
+                  pageIndex: 0,
+                  rects: [],
+                  quote: 'hello',
+                  color: 'yellow',
+                  comment: 'stale remote v1',
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              inks: {},
+              glossary: {},
+              chats: {},
+              translations: {},
+              settings: null,
+              deleted: emptyTombstones(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ mode: 'unchanged', revision: 3, updatedAt: now + 20, missingBlobs: [] }),
+        { status: 200 },
+      );
+    });
+
+    const p1 = syncNow();
+    // Wait until first merge request is actually sent
+    await vi.waitFor(() => {
+      expect(sentComments).toEqual(['draft v1']);
+    });
+
+    // User edits the SAME note while merge #1 is in flight!
+    await db.notes.update('n1', { comment: 'local edit v2', updatedAt: now + 50 });
+    expect((useSync.getState().dirty.notes.n1 ?? 0) > 1).toBe(true);
+
+    releaseFirstSync();
+    await p1;
+
+    // Local in-flight edit v2 MUST NOT be overwritten by stale remote v1
+    expect((await db.notes.get('n1'))?.comment).toBe('local edit v2');
+    // And n1 stayed dirty and queued follow-up sync which sends draft v2!
+    await vi.waitFor(() => {
+      expect(sentComments).toEqual(['draft v1', 'local edit v2']);
+    });
+    expect(useSync.getState().dirty.notes.n1).toBeUndefined();
   });
 });

@@ -44,9 +44,10 @@ export function GlossaryPanel() {
   const add = async () => {
     if (!source.trim() || !target.trim()) return;
     const sc = scope === 'doc' && docId ? docId : 'global';
+    const now = Date.now();
     const dup = await db.glossary.where('scope').equals(sc).filter((g) => g.source.toLowerCase() === source.trim().toLowerCase()).first();
-    if (dup) await db.glossary.update(dup.id, { target: target.trim() });
-    else await db.glossary.add({ id: uid(), source: source.trim(), target: target.trim(), scope: sc, createdAt: Date.now() });
+    if (dup) await db.glossary.update(dup.id, { target: target.trim(), updatedAt: now });
+    else await db.glossary.add({ id: uid(), source: source.trim(), target: target.trim(), scope: sc, createdAt: now, updatedAt: now });
     setSource('');
     setTarget('');
   };
@@ -134,7 +135,8 @@ export function GlossaryPanel() {
               if (!f) return;
               const rows = parseGlossary(await f.text());
               const sc = scope === 'doc' && docId ? docId : 'global';
-              await db.glossary.bulkAdd(rows.map((r) => ({ ...r, id: uid(), scope: sc, createdAt: Date.now() })));
+              const now = Date.now();
+              await db.glossary.bulkAdd(rows.map((r) => ({ ...r, id: uid(), scope: sc, createdAt: now, updatedAt: now })));
               alert(`已导入 ${rows.length} 条术语`);
             }}
           />
@@ -178,7 +180,7 @@ function GlossaryRow({ e }: { e: GlossaryEntry }) {
           style={{ minHeight: 26, padding: '2px 6px' }}
           value={target}
           onChange={(ev) => setTarget(ev.target.value)}
-          onBlur={() => target.trim() && target !== e.target && void db.glossary.update(e.id, { target: target.trim() })}
+          onBlur={() => target.trim() && target !== e.target && void db.glossary.update(e.id, { target: target.trim(), updatedAt: Date.now() })}
         />
       </td>
       <td style={{ width: 32 }}>

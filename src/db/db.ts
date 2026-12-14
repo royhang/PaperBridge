@@ -63,6 +63,7 @@ export interface TranslationRecord {
   source: string;
   result: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ParagraphCache {
@@ -83,6 +84,7 @@ export interface GlossaryEntry {
   /** 'global' or a docId */
   scope: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 /** Rects are normalized to the page box: 0..1 in both axes, origin top-left. */
@@ -109,6 +111,7 @@ export interface NoteRecord {
   /** Cached translation of the quote, if the user translated it. */
   translation?: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ChatRecord {
@@ -135,6 +138,7 @@ export interface InkStroke {
   width: number;
   points: InkPoint[];
   createdAt: number;
+  updatedAt?: number;
 }
 
 export class PaperDB extends Dexie {

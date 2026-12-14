@@ -114,7 +114,7 @@ function sameJson(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs, serverDelRevs, nextRev) {
+function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs, serverDelRevs, nextRev, conflictOpts = null) {
   const deleted = { ...(serverDel ?? {}) };
   const delRevs = { ...(serverDelRevs ?? {}) };
   const merged = { ...(serverMap ?? {}) };
@@ -135,6 +135,27 @@ function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs
     }
   }
 
+  const preserveConflictCopy = (id, winner, loser) => {
+    const baseRev = Number(conflictOpts?.baseRevision ?? 0) || 0;
+    if (!conflictOpts?.isDelta || baseRev <= 0) return;
+    if ((itemRevs[id] ?? 0) <= baseRev) return;
+    const wComment = String(winner?.comment ?? '').trim();
+    const lComment = String(loser?.comment ?? '').trim();
+    if (!wComment || !lComment || wComment === lComment) return;
+    const conflictId = `${id}-conflict-${nextRev}`;
+    if (merged[conflictId]) return;
+    const ts = Math.max(tsOf(winner), tsOf(loser)) + 1;
+    merged[conflictId] = {
+      ...loser,
+      id: conflictId,
+      comment: `[同步冲突副本] ${loser.comment}`,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    itemRevs[conflictId] = nextRev;
+    changed = true;
+  };
+
   for (const [id, b] of Object.entries(clientMap ?? {})) {
     if (!b) continue;
     const a = merged[id];
@@ -153,9 +174,12 @@ function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs
       itemRevs[id] = nextRev;
       changed = true;
     } else if (bTs >= tsOf(a) && !sameJson(a, b)) {
+      preserveConflictCopy(id, b, a);
       merged[id] = b;
       itemRevs[id] = nextRev;
       changed = true;
+    } else if (bTs < tsOf(a) && !sameJson(a, b)) {
+      preserveConflictCopy(id, a, b);
     }
   }
   return { merged, deleted, itemRevs, delRevs, changed };
@@ -166,12 +190,15 @@ function mergeStates(rawServerState, payload) {
   const serverState = ensureRevs(rawServerState);
   const nextRev = (serverState.revision ?? 0) + 1;
   const revs = serverState.revs;
+  const noteConflictOpts = payload.delta === true && Number(payload.baseRevision) > 0
+    ? { isDelta: true, baseRevision: Number(payload.baseRevision) }
+    : null;
 
   const docs = mergeTable(serverState.docs, payload.docs, serverState.deleted?.docs, payload.deleted?.docs, (d) => Number(d.updatedAt ?? d.addedAt ?? 0), revs.docs, revs.deleted.docs, nextRev);
   const collections = mergeTable(serverState.collections, payload.collections, serverState.deleted?.collections, payload.deleted?.collections, (c) => Number(c.updatedAt ?? c.createdAt ?? 0), revs.collections, revs.deleted.collections, nextRev);
-  const notes = mergeTable(serverState.notes, payload.notes, serverState.deleted?.notes, payload.deleted?.notes, (n) => Number(n.createdAt ?? 0), revs.notes, revs.deleted.notes, nextRev);
-  const inks = mergeTable(serverState.inks, payload.inks, serverState.deleted?.inks, payload.deleted?.inks, (s) => Number(s.createdAt ?? 0), revs.inks, revs.deleted.inks, nextRev);
-  const glossary = mergeTable(serverState.glossary, payload.glossary, serverState.deleted?.glossary, payload.deleted?.glossary, (g) => Number(g.createdAt ?? 0), revs.glossary, revs.deleted.glossary, nextRev);
+  const notes = mergeTable(serverState.notes, payload.notes, serverState.deleted?.notes, payload.deleted?.notes, (n) => Number(n.updatedAt ?? n.createdAt ?? 0), revs.notes, revs.deleted.notes, nextRev, noteConflictOpts);
+  const inks = mergeTable(serverState.inks, payload.inks, serverState.deleted?.inks, payload.deleted?.inks, (s) => Number(s.updatedAt ?? s.createdAt ?? 0), revs.inks, revs.deleted.inks, nextRev);
+  const glossary = mergeTable(serverState.glossary, payload.glossary, serverState.deleted?.glossary, payload.deleted?.glossary, (g) => Number(g.updatedAt ?? g.createdAt ?? 0), revs.glossary, revs.deleted.glossary, nextRev);
   const chats = mergeTable(serverState.chats, payload.chats, serverState.deleted?.chats, payload.deleted?.chats, (c) => Number(c.updatedAt ?? 0), revs.chats, revs.deleted.chats, nextRev);
 
   let changed = !hadRevs || docs.changed || collections.changed || notes.changed || inks.changed || glossary.changed || chats.changed;
@@ -181,7 +208,9 @@ function mergeStates(rawServerState, payload) {
   const transRevs = { ...(revs.translations ?? {}) };
   for (const [k, v] of Object.entries(payload.translations ?? {})) {
     const prev = translations[k];
-    if (!prev || (Number(v?.createdAt ?? 0) >= Number(prev?.createdAt ?? 0) && !sameJson(prev, v))) {
+    const vTs = Number(v?.updatedAt ?? v?.createdAt ?? 0);
+    const pTs = Number(prev?.updatedAt ?? prev?.createdAt ?? 0);
+    if (!prev || (vTs >= pTs && !sameJson(prev, v))) {
       translations[k] = v;
       transRevs[k] = nextRev;
       changed = true;

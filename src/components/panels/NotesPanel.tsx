@@ -90,7 +90,7 @@ function NoteItem({ note }: { note: NoteRecord }) {
             key={c}
             className={`swatch ${c}`}
             style={{ width: 12, height: 12, opacity: c === note.color ? 1 : 0.4 }}
-            onClick={() => void db.notes.update(note.id, { color: c })}
+            onClick={() => void db.notes.update(note.id, { color: c, updatedAt: Date.now() })}
             title="改颜色"
           />
         ))}
@@ -104,7 +104,7 @@ function NoteItem({ note }: { note: NoteRecord }) {
             setErr('');
             try {
               const t = await translateText(note.quote, { docId });
-              await db.notes.update(note.id, { translation: t });
+              await db.notes.update(note.id, { translation: t, updatedAt: Date.now() });
             } catch (e) {
               setErr(describeError(e));
             } finally {
@@ -134,7 +134,7 @@ function NoteItem({ note }: { note: NoteRecord }) {
         value={comment}
         rows={1}
         onChange={(e) => setComment(e.target.value)}
-        onBlur={() => comment !== note.comment && void db.notes.update(note.id, { comment })}
+        onBlur={() => comment !== note.comment && void db.notes.update(note.id, { comment, updatedAt: Date.now() })}
       />
     </div>
   );

@@ -6,14 +6,38 @@ export type SyncTable = TombstoneTable | 'translations';
 export type PdfPrefetchMode = 'ondemand' | 'recent' | 'all';
 
 export type TombstoneMap = Record<TombstoneTable, Record<string, number>>;
-export type DirtyMap = Record<SyncTable, string[]>;
+export type DirtyMap = Record<SyncTable, Record<string, number>>;
 
 export function emptyTombstones(): TombstoneMap {
   return { docs: {}, collections: {}, notes: {}, inks: {}, glossary: {}, chats: {} };
 }
 
 export function emptyDirty(): DirtyMap {
-  return { docs: [], collections: [], notes: [], inks: [], glossary: [], chats: [], translations: [] };
+  return { docs: {}, collections: {}, notes: {}, inks: {}, glossary: {}, chats: {}, translations: {} };
+}
+
+export function normalizeDirty(raw: unknown): DirtyMap {
+  const out = emptyDirty();
+  if (!raw || typeof raw !== 'object') return out;
+  const src = raw as Record<string, unknown>;
+  for (const t of Object.keys(out) as SyncTable[]) {
+    const val = src[t];
+    if (Array.isArray(val)) {
+      const map: Record<string, number> = {};
+      for (const id of val) {
+        if (typeof id === 'string' && id) map[id] = 1;
+      }
+      out[t] = map;
+    } else if (val && typeof val === 'object') {
+      const map: Record<string, number> = {};
+      for (const [id, seq] of Object.entries(val as Record<string, unknown>)) {
+        const n = Number(seq);
+        if (id && Number.isFinite(n) && n > 0) map[id] = n;
+      }
+      out[t] = map;
+    }
+  }
+  return out;
 }
 
 export function defaultSyncServerUrl(): string {
@@ -45,11 +69,14 @@ export interface SyncStore {
   lastSyncAt: number;
   lastRevision: number;
   tombstones: TombstoneMap;
-  /** Record IDs modified/created locally since the last successful delta sync. */
+  /** Monotonically increasing local mutation sequence for concurrency-safe dirty ACKs. */
+  dirtySeq: number;
+  /** Record IDs -> local mutation sequence modified/created since the last acknowledged sync. */
   dirty: DirtyMap;
   /** Newly recorded tombstones not yet acknowledged by the server. */
   dirtyTombstones: TombstoneMap;
   dirtySettings: boolean;
+  dirtySettingsSeq: number;
 
   // Ephemeral runtime state
   status: 'idle' | 'syncing' | 'ok' | 'error';
@@ -59,7 +86,8 @@ export interface SyncStore {
 
   set: (patch: Partial<SyncStore>) => void;
   markDirty: (table: SyncTable, id: string) => void;
-  clearDirty: (sent: DirtyMap, sentDeletes: TombstoneMap, sentSettings: boolean) => void;
+  markSettingsDirty: (updatedAt?: number) => void;
+  clearDirty: (sent: DirtyMap, sentDeletes: TombstoneMap, sentSettingsSeq: number) => void;
   recordDelete: (table: TombstoneTable, id: string, at?: number) => void;
   clearAuth: () => void;
 }
@@ -79,9 +107,11 @@ export const useSync = create<SyncStore>()(
       lastSyncAt: 0,
       lastRevision: 0,
       tombstones: emptyTombstones(),
+      dirtySeq: 0,
       dirty: emptyDirty(),
       dirtyTombstones: emptyTombstones(),
       dirtySettings: false,
+      dirtySettingsSeq: 0,
 
       status: 'idle',
       progress: '',
@@ -91,16 +121,36 @@ export const useSync = create<SyncStore>()(
       set: (patch) => set(patch),
       markDirty: (table, id) =>
         set((s) => {
-          const list = s.dirty[table];
-          if (list.includes(id)) return s;
-          return { dirty: { ...s.dirty, [table]: [...list, id] } };
+          const nextSeq = (s.dirtySeq || 0) + 1;
+          return {
+            dirtySeq: nextSeq,
+            dirty: {
+              ...s.dirty,
+              [table]: { ...(s.dirty[table] ?? {}), [id]: nextSeq },
+            },
+          };
         }),
-      clearDirty: (sent, sentDeletes, sentSettings) =>
+      markSettingsDirty: (updatedAt = Date.now()) =>
+        set((s) => {
+          const nextSeq = (s.dirtySeq || 0) + 1;
+          return {
+            dirtySeq: nextSeq,
+            settingsUpdatedAt: updatedAt,
+            dirtySettings: true,
+            dirtySettingsSeq: nextSeq,
+          };
+        }),
+      clearDirty: (sent, sentDeletes, sentSettingsSeq) =>
         set((s) => {
           const nextDirty = emptyDirty();
           for (const t of Object.keys(nextDirty) as SyncTable[]) {
-            const done = new Set(sent[t] ?? []);
-            nextDirty[t] = (s.dirty[t] ?? []).filter((id) => !done.has(id));
+            const cur = s.dirty[t] ?? {};
+            const ack = sent[t] ?? {};
+            const rem: Record<string, number> = {};
+            for (const [id, seq] of Object.entries(cur)) {
+              if ((ack[id] ?? 0) < seq) rem[id] = seq;
+            }
+            nextDirty[t] = rem;
           }
           const nextDel = emptyTombstones();
           for (const t of Object.keys(nextDel) as TombstoneTable[]) {
@@ -112,10 +162,13 @@ export const useSync = create<SyncStore>()(
             }
             nextDel[t] = rem;
           }
+          const settingsCleared = sentSettingsSeq > 0 && sentSettingsSeq >= (s.dirtySettingsSeq || 0);
+          const nextSettingsSeq = settingsCleared ? 0 : (s.dirtySettingsSeq || (s.dirtySettings ? 1 : 0));
           return {
             dirty: nextDirty,
             dirtyTombstones: nextDel,
-            dirtySettings: sentSettings ? false : s.dirtySettings,
+            dirtySettingsSeq: nextSettingsSeq,
+            dirtySettings: nextSettingsSeq > 0,
           };
         }),
       recordDelete: (table, id, at = Date.now()) =>
@@ -139,9 +192,11 @@ export const useSync = create<SyncStore>()(
           lastSyncAt: 0,
           lastRevision: 0,
           tombstones: emptyTombstones(),
+          dirtySeq: 0,
           dirty: emptyDirty(),
           dirtyTombstones: emptyTombstones(),
           dirtySettings: false,
+          dirtySettingsSeq: 0,
           status: 'idle',
           progress: '',
           blobProgress: '',
@@ -163,9 +218,11 @@ export const useSync = create<SyncStore>()(
         lastSyncAt: s.lastSyncAt,
         lastRevision: s.lastRevision,
         tombstones: s.tombstones,
+        dirtySeq: s.dirtySeq,
         dirty: s.dirty,
         dirtyTombstones: s.dirtyTombstones,
         dirtySettings: s.dirtySettings,
+        dirtySettingsSeq: s.dirtySettingsSeq,
       }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
@@ -176,16 +233,35 @@ export const useSync = create<SyncStore>()(
         if (!state.lastAccountKey && state.username && state.serverUrl) {
           patch.lastAccountKey = `${state.serverUrl.trim().replace(/\/+$/, '')}|${state.username.trim().toLowerCase()}`;
         }
+        const normalized = normalizeDirty(state.dirty);
+        const needsDirtyNorm = Object.values(state.dirty ?? {}).some((v) => Array.isArray(v));
+        if (needsDirtyNorm) patch.dirty = normalized;
+        if (state.dirtySettings && !state.dirtySettingsSeq) {
+          patch.dirtySettingsSeq = Math.max(1, state.dirtySeq || 0);
+          patch.dirtySeq = Math.max(state.dirtySeq || 0, patch.dirtySettingsSeq);
+        }
         if (Object.keys(patch).length) state.set(patch);
       },
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<SyncStore>;
+        const dirty = normalizeDirty(p.dirty);
+        let maxSeq = Number(p.dirtySeq ?? 0) || 0;
+        for (const map of Object.values(dirty)) {
+          for (const seq of Object.values(map)) {
+            if (seq > maxSeq) maxSeq = seq;
+          }
+        }
+        const dirtySettingsSeq = Number(p.dirtySettingsSeq ?? 0) || (p.dirtySettings ? Math.max(1, maxSeq) : 0);
+        if (dirtySettingsSeq > maxSeq) maxSeq = dirtySettingsSeq;
         return {
           ...current,
           ...p,
           tombstones: { ...emptyTombstones(), ...(p.tombstones ?? {}) },
-          dirty: { ...emptyDirty(), ...(p.dirty ?? {}) },
+          dirtySeq: maxSeq,
+          dirty,
           dirtyTombstones: { ...emptyTombstones(), ...(p.dirtyTombstones ?? {}) },
+          dirtySettingsSeq,
+          dirtySettings: dirtySettingsSeq > 0,
         };
       },
     },

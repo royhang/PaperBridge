@@ -250,6 +250,7 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
     setDraftKind(null);
     if (!pts.length) return;
     const kind = meta?.kind ?? (inkTool === 'highlighter' ? 'highlighter' : 'pen');
+    const now = Date.now();
     const stroke: InkStroke = {
       id: uid(),
       docId,
@@ -259,7 +260,8 @@ export const InkLayer = memo(function InkLayer({ docId, pageIndex, layer = 'orig
       color: kind === 'highlighter' ? hlColor : penColor,
       width: kind === 'highlighter' ? 16 : penWidth,
       points: pts,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
     void db.inks.add(stroke);
   };

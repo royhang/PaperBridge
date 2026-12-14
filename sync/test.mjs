@@ -358,3 +358,64 @@ test('in-memory state & auth cache stays consistent across writes and external d
     await srv.close();
   }
 });
+
+test('LWW uses updatedAt for notes/glossary and preserves concurrent comment conflict copies', async () => {
+  const srv = await start();
+  try {
+    const reg = await (
+      await fetch(`${srv.base}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'editor', password: 'password123' }),
+      })
+    ).json();
+
+    // Base note + glossary entry created at t=100
+    const m1 = await (
+      await fetch(`${srv.base}/api/sync/merge`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notes: { n1: { id: 'n1', docId: 'd1', pageIndex: 0, rects: [], quote: 'q', color: 'yellow', comment: 'initial', createdAt: 100, updatedAt: 100 } },
+          glossary: { g1: { id: 'g1', source: 'VLM', target: '视觉模型', scope: 'global', createdAt: 100, updatedAt: 100 } },
+        }),
+      })
+    ).json();
+    const baseRev = m1.revision;
+
+    // Device A updates note comment and glossary target at t=200 (keep same createdAt=100)
+    const m2 = await (
+      await fetch(`${srv.base}/api/sync/merge`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseRevision: baseRev,
+          delta: true,
+          notes: { n1: { id: 'n1', docId: 'd1', pageIndex: 0, rects: [], quote: 'q', color: 'yellow', comment: 'Device A comment', createdAt: 100, updatedAt: 200 } },
+          glossary: { g1: { id: 'g1', source: 'VLM', target: '视觉语言模型', scope: 'global', createdAt: 100, updatedAt: 200 } },
+        }),
+      })
+    ).json();
+    assert.equal(m2.state.notes.n1.comment, 'Device A comment');
+    assert.equal(m2.state.glossary.g1.target, '视觉语言模型');
+
+    // Device B (stale baseRev) concurrently edits the SAME note with a different comment -> conflict copy preserved!
+    const m3 = await (
+      await fetch(`${srv.base}/api/sync/merge`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseRevision: baseRev,
+          delta: true,
+          notes: { n1: { id: 'n1', docId: 'd1', pageIndex: 0, rects: [], quote: 'q', color: 'yellow', comment: 'Device B offline comment', createdAt: 100, updatedAt: 180 } },
+        }),
+      })
+    ).json();
+    assert.equal(m3.state.notes.n1.comment, 'Device A comment');
+    const conflictKey = Object.keys(m3.state.notes).find((k) => k.startsWith('n1-conflict-'));
+    assert.ok(conflictKey, 'conflict copy note should be created');
+    assert.match(m3.state.notes[conflictKey].comment, /Device B offline comment/);
+  } finally {
+    await srv.close();
+  }
+});

@@ -595,6 +595,7 @@ function SelectionToolbar() {
   const highlight = (color: HighlightColor) => {
     const snap = { pageIndex: sel.pageIndex, layer: sel.layer, rects: sel.rects, quote: sel.text };
     done();
+    const now = Date.now();
     void db.notes.add({
       id: uid(),
       docId,
@@ -604,7 +605,8 @@ function SelectionToolbar() {
       quote: snap.quote,
       color,
       comment: '',
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     });
   };
 
