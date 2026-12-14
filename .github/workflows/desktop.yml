@@ -4,6 +4,31 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform(s) to build'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - windows
+          - macos
+      macos_runner:
+        description: 'macOS runner label for manual dispatch'
+        type: choice
+        default: 'macos-latest'
+        options:
+          - macos-latest
+          - macos-15
+          - macos-14
+      attach_release:
+        description: 'Attach built installers to matching GitHub Release'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Optional release tag override (defaults to v<version>)'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -13,8 +38,48 @@ defaults:
     shell: bash
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
+
+      - name: Verify versions and run release test gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          pnpm install --frozen-lockfile
+          VERSION=$(node -p "require('./package.json').version")
+          DESKTOP_VERSION=$(node -p "require('./desktop/package.json').version")
+          if [ "$VERSION" != "$DESKTOP_VERSION" ]; then
+            echo "Version mismatch: package.json=$VERSION vs desktop/package.json=$DESKTOP_VERSION" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "release" ] && [ "$RELEASE_TAG" != "v${VERSION}" ]; then
+            echo "Release tag mismatch: tag=$RELEASE_TAG vs package.json=v${VERSION}" >&2
+            exit 1
+          fi
+          pnpm lint
+          pnpm test
+          pnpm test:sync
+          pnpm test:proxy
+
   windows:
+    needs: verify
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -43,18 +108,21 @@ jobs:
           pnpm -C desktop dist:win
           pnpm -C desktop dist:win-setup
 
-      - name: Verify Windows release artifacts
+      - name: Verify Windows release artifacts & checksums
         id: pkg
         run: |
           VERSION=$(node -p "require('./package.json').version")
           ZIP="desktop/release/PaperBridge-${VERSION}-win-x64.zip"
           EXE="desktop/release/PaperBridge-Setup-${VERSION}-x64.exe"
+          SHA="desktop/release/PaperBridge-${VERSION}-windows.sha256"
           test -f "$ZIP"
           test -f "$EXE"
-          ls -lh "$ZIP" "$EXE"
+          (cd desktop/release && sha256sum "PaperBridge-${VERSION}-win-x64.zip" "PaperBridge-Setup-${VERSION}-x64.exe" > "PaperBridge-${VERSION}-windows.sha256")
+          ls -lh "$ZIP" "$EXE" "$SHA"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           echo "exe=$EXE" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       - name: Upload Windows workflow artifacts
         uses: actions/upload-artifact@v4
@@ -63,21 +131,30 @@ jobs:
           path: |
             ${{ steps.pkg.outputs.zip }}
             ${{ steps.pkg.outputs.exe }}
+            ${{ steps.pkg.outputs.sha }}
 
       - name: Attach Windows installers to GitHub Release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.attach_release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v${{ steps.pkg.outputs.version }}"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${{ steps.pkg.outputs.version }}"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" "${{ steps.pkg.outputs.exe }}" --clobber
+            gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" "${{ steps.pkg.outputs.exe }}" "${{ steps.pkg.outputs.sha }}" --clobber
             echo "Uploaded Windows artifacts to release $TAG"
           else
-            echo "Release $TAG does not exist yet; artifacts are available in workflow run."
+            echo "Release $TAG does not exist yet; artifacts are available in workflow run." >&2
+            exit 1
           fi
 
   macos:
-    runs-on: macos-latest
+    needs: verify
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -106,18 +183,21 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: pnpm -C desktop dist:mac
 
-      - name: Verify macOS release artifacts
+      - name: Verify macOS release artifacts & checksums
         id: pkg
         run: |
           VERSION=$(node -p "require('./package.json').version")
           ARM="desktop/release/PaperBridge-${VERSION}-mac-arm64.dmg"
           X64="desktop/release/PaperBridge-${VERSION}-mac-x64.dmg"
+          SHA="desktop/release/PaperBridge-${VERSION}-macos.sha256"
           test -f "$ARM"
           test -f "$X64"
-          ls -lh "$ARM" "$X64"
+          (cd desktop/release && shasum -a 256 "PaperBridge-${VERSION}-mac-arm64.dmg" "PaperBridge-${VERSION}-mac-x64.dmg" > "PaperBridge-${VERSION}-macos.sha256")
+          ls -lh "$ARM" "$X64" "$SHA"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "arm=$ARM" >> "$GITHUB_OUTPUT"
           echo "x64=$X64" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS workflow artifacts
         uses: actions/upload-artifact@v4
@@ -126,15 +206,21 @@ jobs:
           path: |
             ${{ steps.pkg.outputs.arm }}
             ${{ steps.pkg.outputs.x64 }}
+            ${{ steps.pkg.outputs.sha }}
 
       - name: Attach macOS DMGs to GitHub Release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.attach_release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v${{ steps.pkg.outputs.version }}"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${{ steps.pkg.outputs.version }}"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.pkg.outputs.arm }}" "${{ steps.pkg.outputs.x64 }}" --clobber
+            gh release upload "$TAG" "${{ steps.pkg.outputs.arm }}" "${{ steps.pkg.outputs.x64 }}" "${{ steps.pkg.outputs.sha }}" --clobber
             echo "Uploaded macOS artifacts to release $TAG"
           else
-            echo "Release $TAG does not exist yet; artifacts are available in workflow run."
+            echo "Release $TAG does not exist yet; artifacts are available in workflow run." >&2
+            exit 1
           fi

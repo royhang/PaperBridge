@@ -12,6 +12,15 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      attach_release:
+        description: 'Attach built APK to matching GitHub Release'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Optional release tag override (defaults to v<version>)'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -19,6 +28,7 @@ permissions:
 jobs:
   android-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +41,25 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Verify versions and run tests
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          pnpm install --frozen-lockfile
+          VERSION=$(node -p "require('./package.json').version")
+          DESKTOP_VERSION=$(node -p "require('./desktop/package.json').version")
+          if [ "$VERSION" != "$DESKTOP_VERSION" ]; then
+            echo "Version mismatch: package.json=$VERSION vs desktop/package.json=$DESKTOP_VERSION" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "release" ] && [ "$RELEASE_TAG" != "v${VERSION}" ]; then
+            echo "Release tag mismatch: tag=$RELEASE_TAG vs package.json=v${VERSION}" >&2
+            exit 1
+          fi
+          pnpm lint
+          pnpm test
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -40,9 +69,8 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Install web dependencies & build dist
+      - name: Build web dist & prepare Android assets
         run: |
-          pnpm install --frozen-lockfile
           pnpm build
           node android/scripts/prepare.mjs
 
@@ -52,11 +80,18 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_ANDROID_KEYSTORE: ${{ vars.REQUIRE_ANDROID_KEYSTORE }}
         run: |
           KS_PATH="$GITHUB_WORKSPACE/android/release.jks"
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            echo "RELEASE_STRICT_SIGNING=true" >> "$GITHUB_ENV"
+          elif [ "$REQUIRE_ANDROID_KEYSTORE" = "true" ]; then
+            echo "ANDROID_KEYSTORE_B64 secret is required when REQUIRE_ANDROID_KEYSTORE=true." >&2
+            echo "Generate one with keytool and set it via: gh secret set ANDROID_KEYSTORE_B64" >&2
+            exit 1
           else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret is not configured; using temporary keystore (in-place APK upgrades will require reinstalling). Configure ANDROID_KEYSTORE_B64 to enable stable release signing."
             keytool -genkeypair -v -keystore "$KS_PATH" -storetype PKCS12 \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -alias "${ANDROID_KEY_ALIAS:-paperbridge}" \
@@ -73,30 +108,40 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'paperbridge' }}
         run: gradle -p android assembleRelease --no-daemon
 
-      - name: Rename APK with version
+      - name: Rename APK with version and generate checksum
         id: pkg
         run: |
           VERSION=$(node -p "require('./package.json').version")
           APK_OUT="PaperBridge-${VERSION}-android.apk"
+          SHA_OUT="${APK_OUT}.sha256"
           cp android/app/build/outputs/apk/release/app-release.apk "$APK_OUT"
-          ls -lh "$APK_OUT"
+          sha256sum "$APK_OUT" > "$SHA_OUT"
+          ls -lh "$APK_OUT" "$SHA_OUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "apk=$APK_OUT" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA_OUT" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: PaperBridge-${{ steps.pkg.outputs.version }}-android-apk
-          path: ${{ steps.pkg.outputs.apk }}
+          path: |
+            ${{ steps.pkg.outputs.apk }}
+            ${{ steps.pkg.outputs.sha }}
 
-      - name: Attach APK to GitHub Release (if release tag exists)
+      - name: Attach APK to GitHub Release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.attach_release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v${{ steps.pkg.outputs.version }}"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${{ steps.pkg.outputs.version }}"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" --clobber
-            echo "Uploaded ${{ steps.pkg.outputs.apk }} to release $TAG"
+            gh release upload "$TAG" "${{ steps.pkg.outputs.apk }}" "${{ steps.pkg.outputs.sha }}" --clobber
+            echo "Uploaded ${{ steps.pkg.outputs.apk }} and ${{ steps.pkg.outputs.sha }} to release $TAG"
           else
-            echo "Release $TAG does not exist yet; APK is available in workflow artifacts."
+            echo "Release $TAG does not exist yet; APK is available in workflow artifacts." >&2
+            exit 1
           fi

@@ -39,6 +39,8 @@ android {
             shrinkResources false
             if (signingConfigs.release.storeFile != null) {
                 signingConfig signingConfigs.release
+            } else if (System.getenv('RELEASE_STRICT_SIGNING') == 'true') {
+                throw new GradleException('ANDROID_KEYSTORE_PATH is required when RELEASE_STRICT_SIGNING=true')
             } else {
                 signingConfig signingConfigs.debug
             }
