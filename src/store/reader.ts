@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { PDFDocumentProxy } from '../pdf/loader';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
+import type { PageDiag } from '../pdfout/translatePdf';
 import { db, type InkTarget, type NRect } from '../db/db';
 import type { ReaderSnapshot } from './tabs';
 
@@ -85,6 +86,8 @@ interface ReaderStore {
   bumpTransVersion: () => void;
   /** Per page translated PDF (rendered in the 双栏 / 译文 views). */
   pageStates: Record<number, PageState>;
+  /** Per-block translation/typesetting diagnostics published by each translated page. */
+  pageDiags: Record<number, PageDiag>;
   viewMode: ViewMode;
   /** Text handed from the selection toolbar to the glossary / chat panels. */
   handoff: { target: 'glossary' | 'chat'; text: string; nonce: number } | null;
@@ -142,6 +145,7 @@ interface ReaderStore {
   setFullTextRunning: (b: boolean) => void;
   setFullTextPaused: (b: boolean) => void;
   setPageState: (page: number, s: PageState) => void;
+  setPageDiag: (page: number, diag: PageDiag) => void;
   setViewMode: (m: ViewMode) => void;
 }
 
@@ -165,9 +169,10 @@ export const useReader = create<ReaderStore>()((set) => ({
   fullTextRunning: false,
   fullTextPaused: false,
   transVersion: 0,
-  resetTranslations: () => set((s) => ({ paraStates: {}, pageStates: {}, transVersion: s.transVersion + 1 })),
+  resetTranslations: () => set((s) => ({ paraStates: {}, pageStates: {}, pageDiags: {}, transVersion: s.transVersion + 1 })),
   bumpTransVersion: () => set((s) => ({ transVersion: s.transVersion + 1 })),
   pageStates: {},
+  pageDiags: {},
   viewMode: 'original',
   handoff: null,
   inkTool: 'none',
@@ -248,6 +253,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         job: null,
         paraStates: keepTrans ? snapshot.paraStates : {},
         pageStates: keepTrans ? snapshot.pageStates : {},
+        pageDiags: keepTrans ? (snapshot.pageDiags ?? {}) : {},
         focusParagraph: null,
         fullTextRunning: false,
         fullTextPaused: false,
@@ -270,6 +276,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       job: null,
       paraStates: {},
       pageStates: {},
+      pageDiags: {},
       fullTextRunning: false,
       fullTextPaused: false,
       outlineOpen: false,
@@ -300,6 +307,7 @@ export const useReader = create<ReaderStore>()((set) => ({
     set(fullTextRunning ? { fullTextRunning } : { fullTextRunning, fullTextPaused: false }),
   setFullTextPaused: (fullTextPaused) => set({ fullTextPaused }),
   setPageState: (page, st) => set((s) => ({ pageStates: { ...s.pageStates, [page]: st } })),
+  setPageDiag: (page, diag) => set((s) => ({ pageDiags: { ...s.pageDiags, [page]: diag } })),
   setViewMode: (viewMode) =>
     set((s) => {
       if (s.docId && s.viewMode !== viewMode) {

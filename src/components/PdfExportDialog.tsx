@@ -1,9 +1,11 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { db } from '../db/db';
 import { useEscape } from '../lib/useEscape';
+import { summarizeDiagnostics } from '../pdfout/diagnostics';
 import type { PdfMode } from '../pdfout/translatePdf';
 import { download, exportDocPdf } from '../services/export';
+import { locateDiagIssue } from '../services/fulltext';
 import { describeError } from '../services/translate';
 import { usePdfExport } from '../store/pdfExport';
 import { useReader } from '../store/reader';
@@ -35,6 +37,7 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
   const [downloadingOrig, setDownloadingOrig] = useState(false);
   const [origMsg, setOrigMsg] = useState('');
   const [origError, setOrigError] = useState('');
+  const [showDiag, setShowDiag] = useState(false);
 
   const to = Math.min(numPages, Math.max(1, customTo ?? numPages));
 
@@ -79,6 +82,10 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
 
   const error = origError || job?.error || '';
   const result = job?.status === 'done' ? job.result : undefined;
+  const diagSummary = useMemo(
+    () => (result?.diagnostics?.length ? summarizeDiagnostics(result.diagnostics) : null),
+    [result],
+  );
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -232,9 +239,60 @@ export function PdfExportDialog({ docId, onClose }: { docId: string; onClose: ()
             <div style={{ marginTop: 14 }}>
               <div className="hint" style={{ marginBottom: 8 }}>
                 已生成：{result.stats.pages} 页、{result.stats.paragraphs} 段、{result.stats.formulas} 处行内公式，{(result.blob.size / 1048576).toFixed(1)} MB
-                {result.stats.overflow > 0 && `；${result.stats.overflow} 段译文过长已缩小字号`}
+                {result.stats.overflow > 0 && `；${result.stats.overflow} 段译文过长无法排入版面（已保留原文）`}
+                {diagSummary && diagSummary.byStatus.placeholder > 0 && `；${diagSummary.byStatus.placeholder} 段公式占位符异常`}
+                {diagSummary && diagSummary.byStatus.numbers > 0 && `；${diagSummary.byStatus.numbers} 段数字异常`}
+                {diagSummary && diagSummary.byStatus.short > 0 && `；${diagSummary.byStatus.short} 段译文过短`}
                 {result.stats.skippedPages.length > 0 && `；跳过旋转页 ${result.stats.skippedPages.map((p) => p + 1).join('、')}`}
               </div>
+              {diagSummary && diagSummary.issueCount > 0 && (
+                <div style={{ marginBottom: 10 }}>
+                  <button className="btn sm" onClick={() => setShowDiag((v) => !v)}>
+                    {showDiag ? '收起质量报告' : `查看质量报告（${diagSummary.issueCount} 处待核查）`}
+                  </button>
+                  {showDiag && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        maxHeight: 190,
+                        overflowY: 'auto',
+                        display: 'grid',
+                        gap: 6,
+                        padding: 8,
+                        borderRadius: 8,
+                        border: '1px solid var(--border)',
+                        background: 'var(--bg-sunken)',
+                      }}
+                    >
+                      {diagSummary.issues.map((iss) => (
+                        <div key={`${iss.pageIndex}-${iss.blockId}`} style={{ fontSize: 12, borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>
+                          <div className="row" style={{ gap: 6, marginBottom: 3 }}>
+                            <span style={{ fontWeight: 600 }}>p.{iss.pageIndex + 1}</span>
+                            <span className="badge">{iss.label}</span>
+                            <div className="spacer" />
+                            {isReaderDoc && (
+                              <button
+                                className="btn ghost sm"
+                                onClick={() => {
+                                  void locateDiagIssue(iss.pageIndex, iss.paraId);
+                                  onClose();
+                                }}
+                              >
+                                在阅读器定位
+                              </button>
+                            )}
+                          </div>
+                          {iss.translation && (
+                            <div className="hint" style={{ whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>
+                              未能排入的译文：{iss.translation}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {job.autoDownload && (
                 <div className="hint" style={{ marginBottom: 8 }}>
                   已自动触发下载；若浏览器未自动保存，可点击下方按钮手动下载或预览。

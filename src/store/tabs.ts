@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { maxWarmPdfs } from '../lib/perf';
 import type { PDFDocumentProxy, PDFLoadingTask } from '../pdf/loader';
+import type { PageDiag } from '../pdfout/translatePdf';
 import type { PageState, ParaState, SideTab, ViewMode } from './reader';
 
 export interface OpenTab {
@@ -24,6 +25,7 @@ export interface ReaderSnapshot {
   sideTab: SideTab;
   sideOpen: boolean;
   pageStates: Record<number, PageState>;
+  pageDiags?: Record<number, PageDiag>;
   paraStates: Record<string, ParaState>;
   transVersion: number;
 }

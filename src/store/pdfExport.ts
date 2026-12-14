@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { db, uid } from '../db/db';
-import type { PdfMode, PdfTranslateOptions, PdfTranslateStats } from '../pdfout/translatePdf';
+import type { PageDiag, PdfMode, PdfTranslateOptions, PdfTranslateStats } from '../pdfout/translatePdf';
 import { download } from '../services/export';
 import { ensurePdfBlobDownloaded } from '../services/sync';
 import { describeError } from '../services/translate';
@@ -9,6 +9,7 @@ export interface PdfExportResult {
   url: string;
   blob: Blob;
   stats: PdfTranslateStats;
+  diagnostics?: PageDiag[];
   mode: PdfMode;
 }
 
@@ -42,7 +43,7 @@ export interface StartPdfExportOptions {
 
 export interface PdfExportDeps {
   loadBytes?: (docId: string) => Promise<ArrayBuffer>;
-  buildPdf?: (opts: PdfTranslateOptions) => Promise<{ bytes: Uint8Array; stats: PdfTranslateStats }>;
+  buildPdf?: (opts: PdfTranslateOptions) => Promise<{ bytes: Uint8Array; stats: PdfTranslateStats; diagnostics?: PageDiag[] }>;
   saveFile?: (filename: string, data: Blob, type?: string) => void;
   createUrl?: (blob: Blob) => string;
   revokeUrl?: (url: string) => void;
@@ -185,7 +186,7 @@ export const usePdfExport = create<PdfExportStore>()((set, get) => ({
         deps?.buildPdf ??
         (async (buildOpts: PdfTranslateOptions) => (await import('../pdfout/translatePdf')).buildTranslatedPdf(buildOpts));
 
-      const { bytes: outBytes, stats } = await buildPdf({
+      const { bytes: outBytes, stats, diagnostics } = await buildPdf({
         docId,
         title,
         bytes,
@@ -230,7 +231,7 @@ export const usePdfExport = create<PdfExportStore>()((set, get) => ({
               status: 'done',
               frac: 1,
               msg: shouldAuto ? '已生成并自动下载' : '已生成',
-              result: { url, blob, stats, mode },
+              result: { url, blob, stats, diagnostics, mode },
               bannerVisible: true,
               finishedAt: Date.now(),
             },

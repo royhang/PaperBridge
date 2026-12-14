@@ -109,6 +109,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
           sideTab: st.sideTab,
           sideOpen: st.sideOpen,
           pageStates: st.pageStates,
+          pageDiags: st.pageDiags,
           paraStates: st.paraStates,
           transVersion: st.transVersion,
         });

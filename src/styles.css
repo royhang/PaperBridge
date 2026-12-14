@@ -524,6 +524,42 @@ a {
   outline: 2px solid #ea580c;
   outline-offset: 0;
 }
+.diag-center {
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+.diag-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  background: var(--bg-sunken);
+  flex-wrap: wrap;
+}
+.diag-body {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+}
+.diag-list {
+  display: grid;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.diag-card {
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.diag-badge {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
 @media (max-width: 760px) {
   .outline-sidebar {
     position: absolute;

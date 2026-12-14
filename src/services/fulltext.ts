@@ -12,6 +12,7 @@ import { getPageParagraphs, type PDFDocumentProxy } from '../pdf/loader';
 import { isTranslatable } from '../pdf/paragraphs';
 import type { Paragraph } from '../pdf/types';
 import { PLACEHOLDER_RULE, withRetry } from '../pdfout/common';
+import { RETRYABLE_ISSUE_SET, summarizeDiagnostics } from '../pdfout/diagnostics';
 import type { PageDiag, PageItem, PagePlan } from '../pdfout/translatePdf';
 import { getSettings } from '../store/settings';
 import { useReader, type ParaState } from '../store/reader';
@@ -304,6 +305,7 @@ function maybeRenderPage(sess: Session, plan: PagePlan, current: () => boolean, 
       );
       if (!latest()) return;
       sess.diags.set(pi, diag);
+      useReader.getState().setPageDiag(pi, diag);
       set(bytes ? { status: 'done', bytes } : { status: 'skipped', msg: '这一页的译文都无法安全排入版面，保留原文' });
     } catch (e) {
       console.error('render translated page', pi, e);
@@ -659,6 +661,102 @@ export async function getRawParagraphTranslation(pageIndex: number, paraId: stri
     if (hit?.result) raw[k] = hit.result;
   }
   return raw[k] || undefined;
+}
+
+/** Locate and highlight a diagnosed paragraph inside the PDF viewer. */
+export async function locateDiagIssue(pageIndex: number, paraId: string): Promise<void> {
+  const sess = getSession();
+  if (!sess) return;
+  const plan = await getPlan(sess, pageIndex);
+  const para = plan.paragraphs.find((p) => p.id === paraId) ?? panelParagraphs(plan).find((p) => p.id === paraId);
+  const st = useReader.getState();
+  st.setFocusParagraph({ id: paraId, pageIndex });
+  st.scrollTo(pageIndex, para?.bbox.y);
+}
+
+/** Re-translate a diagnosed paragraph cleanly and re-render its page. */
+export async function retryDiagIssue(pageIndex: number, paraId: string): Promise<void> {
+  const sess = getSession();
+  if (!sess) return;
+  const found = await resolveOwnerPlan(sess, pageIndex, paraId);
+  if (!found) return;
+  const item = found.plan.items[found.k];
+  const targetPara = item.cont?.para.id === paraId ? item.cont.para : item.para;
+  await retryParagraph(targetPara, { bypassCache: true });
+}
+
+/** Save a user-edited translation for a diagnosed paragraph, lock it, and re-typeset its page. */
+export async function editDiagIssue(pageIndex: number, paraId: string, editedText: string): Promise<void> {
+  const sess = getSession();
+  if (!sess) return;
+  const found = await resolveOwnerPlan(sess, pageIndex, paraId);
+  if (!found) return;
+  const item = found.plan.items[found.k];
+  const targetPara = item.cont?.para.id === paraId ? item.cont.para : item.para;
+  await setManualParagraphTranslation(targetPara, editedText);
+}
+
+/** Re-translate all retryable quality issues (formula/numbers/short/empty/identical) across analyzed pages. */
+export async function retranslateAllRetryableIssues(): Promise<{ retried: number; skippedManual: number }> {
+  const sess = getSession();
+  if (!sess) return { retried: 0, skippedManual: 0 };
+  const current = captureEpoch();
+  const summary = summarizeDiagnostics(Object.values(useReader.getState().pageDiags));
+  const retryable = summary.issues.filter((iss) => RETRYABLE_ISSUE_SET.has(iss.status));
+  if (!retryable.length) return { retried: 0, skippedManual: 0 };
+
+  const targetKeys = new Set<string>();
+  const targets: { plan: PagePlan; k: number; item: PageItem }[] = [];
+  for (const iss of retryable) {
+    const found = await resolveOwnerPlan(sess, iss.pageIndex, iss.paraId);
+    if (!found) continue;
+    const key = `${found.plan.pageIndex}:${found.k}`;
+    if (targetKeys.has(key)) continue;
+    targetKeys.add(key);
+    targets.push({ plan: found.plan, k: found.k, item: found.plan.items[found.k] });
+  }
+  if (!targets.length || !current()) return { retried: 0, skippedManual: 0 };
+
+  const details = await getCachedTranslationsDetailed(
+    targets.map((t) => t.item.text),
+    opts(),
+  );
+  if (!current()) return { retried: 0, skippedManual: 0 };
+
+  const runnable: typeof targets = [];
+  let skippedManual = 0;
+  targets.forEach((t, i) => {
+    if (details[i]?.manual || metaFor(sess, t.plan)[t.k]?.manual) skippedManual++;
+    else runnable.push(t);
+  });
+  if (!runnable.length) return { retried: 0, skippedManual };
+
+  useReader.getState().setParaStates(
+    Object.fromEntries(runnable.flatMap((t) => paraIds(t.item).map((id) => [id, { status: 'running' } as ParaState]))),
+  );
+  const batches = makeBatches(runnable, Math.max(1, getSettings().batchSize));
+  for (const batch of batches) {
+    if (!current()) break;
+    const outputs = await withRetry(() =>
+      translateBatch(
+        batch.map((b) => b.item.text),
+        { ...opts(), bypassCache: true, urgent: true },
+      ),
+    );
+    if (!current()) break;
+    batch.forEach((b, idx) => {
+      rawFor(sess, b.plan)[b.k] = outputs[idx];
+      metaFor(sess, b.plan)[b.k] = {};
+    });
+    useReader.getState().setParaStates(await showParagraphs(sess, batch.map((b, idx) => ({ item: b.item, t: outputs[idx] }))));
+  }
+  if (current()) {
+    for (const plan of new Set(runnable.map((r) => r.plan))) {
+      maybeRenderPage(sess, plan, current, true);
+      wakeNext(sess, plan.pageIndex, current);
+    }
+  }
+  return { retried: runnable.length, skippedManual };
 }
 
 /** Save a user-edited translation, lock it against automatic re-translation, and re-render the PDF page. */
