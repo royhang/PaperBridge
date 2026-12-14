@@ -137,13 +137,19 @@ jobs:
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.attach_release)
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          ZIP_FILE: ${{ steps.pkg.outputs.zip }}
+          EXE_FILE: ${{ steps.pkg.outputs.exe }}
+          SHA_FILE: ${{ steps.pkg.outputs.sha }}
         run: |
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="v${{ steps.pkg.outputs.version }}"
+          TAG="${INPUT_TAG:-v${PKG_VERSION}}"
+          if [ "$TAG" != "v${PKG_VERSION}" ]; then
+            echo "Release tag mismatch: target=$TAG vs package.json=v${PKG_VERSION}" >&2
+            exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" "${{ steps.pkg.outputs.exe }}" "${{ steps.pkg.outputs.sha }}" --clobber
+            gh release upload "$TAG" "$ZIP_FILE" "$EXE_FILE" "$SHA_FILE" --clobber
             echo "Uploaded Windows artifacts to release $TAG"
           else
             echo "Release $TAG does not exist yet; artifacts are available in workflow run." >&2
@@ -212,13 +218,19 @@ jobs:
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.attach_release)
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          ARM_FILE: ${{ steps.pkg.outputs.arm }}
+          X64_FILE: ${{ steps.pkg.outputs.x64 }}
+          SHA_FILE: ${{ steps.pkg.outputs.sha }}
         run: |
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="v${{ steps.pkg.outputs.version }}"
+          TAG="${INPUT_TAG:-v${PKG_VERSION}}"
+          if [ "$TAG" != "v${PKG_VERSION}" ]; then
+            echo "Release tag mismatch: target=$TAG vs package.json=v${PKG_VERSION}" >&2
+            exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.pkg.outputs.arm }}" "${{ steps.pkg.outputs.x64 }}" "${{ steps.pkg.outputs.sha }}" --clobber
+            gh release upload "$TAG" "$ARM_FILE" "$X64_FILE" "$SHA_FILE" --clobber
             echo "Uploaded macOS artifacts to release $TAG"
           else
             echo "Release $TAG does not exist yet; artifacts are available in workflow run." >&2
