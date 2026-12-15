@@ -79,6 +79,9 @@ interface ReaderStore {
   paraStates: Record<string, ParaState>;
   fullTextRunning: boolean;
   fullTextPaused: boolean;
+  /** Live per-document background/foreground translation job states (`docId -> status`). */
+  fullTextJobs: Record<string, 'running' | 'paused'>;
+  setDocFullTextStatus: (docId: string, status: 'running' | 'paused' | null) => void;
   /** Bumped whenever translation settings change, so views re-read the cache. */
   transVersion: number;
   resetTranslations: () => void;
@@ -168,8 +171,18 @@ export const useReader = create<ReaderStore>()((set) => ({
   paraStates: {},
   fullTextRunning: false,
   fullTextPaused: false,
+  fullTextJobs: {},
   transVersion: 0,
-  resetTranslations: () => set((s) => ({ paraStates: {}, pageStates: {}, pageDiags: {}, transVersion: s.transVersion + 1 })),
+  resetTranslations: () =>
+    set((s) => ({
+      paraStates: {},
+      pageStates: {},
+      pageDiags: {},
+      fullTextJobs: {},
+      fullTextRunning: false,
+      fullTextPaused: false,
+      transVersion: s.transVersion + 1,
+    })),
   bumpTransVersion: () => set((s) => ({ transVersion: s.transVersion + 1 })),
   pageStates: {},
   pageDiags: {},
@@ -255,8 +268,8 @@ export const useReader = create<ReaderStore>()((set) => ({
         pageStates: keepTrans ? snapshot.pageStates : {},
         pageDiags: keepTrans ? (snapshot.pageDiags ?? {}) : {},
         focusParagraph: null,
-        fullTextRunning: false,
-        fullTextPaused: false,
+        fullTextRunning: !!s.fullTextJobs[docId],
+        fullTextPaused: s.fullTextJobs[docId] === 'paused',
         outlineOpen: false,
         searchOpen: false,
         searchQuery: '',
@@ -303,9 +316,37 @@ export const useReader = create<ReaderStore>()((set) => ({
   scrollTo: (pageIndex, y) => set({ scrollTarget: { pageIndex, y, nonce: ++scrollSeq } }),
   setParaState: (id, st) => set((s) => ({ paraStates: { ...s.paraStates, [id]: st } })),
   setParaStates: (m) => set((s) => ({ paraStates: { ...s.paraStates, ...m } })),
+  setDocFullTextStatus: (docId, status) =>
+    set((s) => {
+      const next = { ...s.fullTextJobs };
+      if (status === null) delete next[docId];
+      else next[docId] = status;
+      if (s.docId !== docId) return { fullTextJobs: next };
+      return {
+        fullTextJobs: next,
+        fullTextRunning: status !== null,
+        fullTextPaused: status === 'paused',
+      };
+    }),
   setFullTextRunning: (fullTextRunning) =>
-    set(fullTextRunning ? { fullTextRunning } : { fullTextRunning, fullTextPaused: false }),
-  setFullTextPaused: (fullTextPaused) => set({ fullTextPaused }),
+    set((s) => {
+      const next = { ...s.fullTextJobs };
+      if (s.docId) {
+        if (fullTextRunning) next[s.docId] = s.fullTextPaused ? 'paused' : 'running';
+        else delete next[s.docId];
+      }
+      return fullTextRunning
+        ? { fullTextRunning, fullTextJobs: next }
+        : { fullTextRunning, fullTextPaused: false, fullTextJobs: next };
+    }),
+  setFullTextPaused: (fullTextPaused) =>
+    set((s) => {
+      const next = { ...s.fullTextJobs };
+      if (s.docId && s.fullTextRunning) {
+        next[s.docId] = fullTextPaused ? 'paused' : 'running';
+      }
+      return { fullTextPaused, fullTextJobs: next };
+    }),
   setPageState: (page, st) => set((s) => ({ pageStates: { ...s.pageStates, [page]: st } })),
   setPageDiag: (page, diag) => set((s) => ({ pageDiags: { ...s.pageDiags, [page]: diag } })),
   setViewMode: (viewMode) =>

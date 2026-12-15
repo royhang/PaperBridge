@@ -4,7 +4,7 @@ import { inkStrokeLayer } from '../lib/ink';
 import { isTouchTabletOrMobile } from '../lib/perf';
 import { nextPdfTheme, resolvePdfTheme, useResolvedDark } from '../lib/theme';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
-import { invalidateTranslations, pauseFullText, resumeFullText, runFullText, stopFullText } from '../services/fulltext';
+import { getFullTextLiveState, invalidateTranslations, pauseFullText, resumeFullText, runFullText, stopFullText } from '../services/fulltext';
 import { ensurePdfBlobDownloaded } from '../services/sync';
 import { usePdfExport } from '../store/pdfExport';
 import { resolveInitialViewMode, useReader } from '../store/reader';
@@ -79,19 +79,38 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         setWarmPdf(docId, freshTask, loaded);
       }
       if (!cancelled) setLoadMsg('');
-      const snap = getReaderSnapshot(docId);
+      const baseSnap = getReaderSnapshot(docId);
+      const live = getFullTextLiveState(docId);
       const jump = useTabs.getState().consumePendingPage(docId);
-      const start = jump ? jump - 1 : (snap?.currentPage ?? doc.lastPage);
+      const start = jump ? jump - 1 : (baseSnap?.currentPage ?? doc.lastPage);
       const clamped = Math.max(0, Math.min(start, loaded.numPages - 1));
-      const cachedCount = !snap?.viewMode && !doc.lastViewMode ? await db.translations.where('docId').equals(docId).count() : 0;
+      const cachedCount = !baseSnap?.viewMode && !doc.lastViewMode ? await db.translations.where('docId').equals(docId).count() : 0;
       if (cancelled) return;
       const initialViewMode = resolveInitialViewMode({
-        snapshotViewMode: snap?.viewMode,
+        snapshotViewMode: baseSnap?.viewMode,
         savedViewMode: doc.lastViewMode,
         cachedTranslationsCount: cachedCount,
         isNarrowScreen: window.innerWidth < 760,
       });
-      useReader.getState().open(docId, doc.title, loaded, clamped, snap, initialViewMode);
+      const stNow = useReader.getState();
+      const snap = baseSnap
+        ? live
+          ? { ...baseSnap, pageStates: live.pageStates, pageDiags: live.pageDiags, paraStates: live.paraStates }
+          : baseSnap
+        : live
+          ? {
+              currentPage: clamped,
+              scale: stNow.scale,
+              viewMode: initialViewMode,
+              sideTab: stNow.sideTab,
+              sideOpen: stNow.sideOpen,
+              pageStates: live.pageStates,
+              pageDiags: live.pageDiags,
+              paraStates: live.paraStates,
+              transVersion: stNow.transVersion,
+            }
+          : undefined;
+      stNow.open(docId, doc.title, loaded, clamped, snap, initialViewMode);
       useTabs.getState().updateTab(docId, { title: doc.title, page: clamped });
       if (useTabs.getState().active.kind === 'doc') document.title = `${doc.title} · PaperBridge`;
       const openedAt = Date.now();
@@ -105,8 +124,9 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
     return () => {
       cancelled = true;
       const st = useReader.getState();
+      const stillOpen = useTabs.getState().tabs.some((t) => t.docId === docId);
       // Preserve reading & translated page state when switching to another tab (if this tab is still open)
-      if (st.docId === docId && useTabs.getState().tabs.some((t) => t.docId === docId)) {
+      if (st.docId === docId && stillOpen) {
         saveReaderSnapshot(docId, {
           currentPage: st.currentPage,
           scale: st.scale,
@@ -120,7 +140,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         });
         useTabs.getState().updateTab(docId, { page: st.currentPage });
       }
-      stopFullText();
+      if (!stillOpen) stopFullText(docId);
       if (st.docId === docId) st.close();
       if (freshTask && !getWarmPdf(docId)) void freshTask.destroy();
     };

@@ -41,9 +41,14 @@ interface WarmPdf {
 const warmPdfs = new Map<string, WarmPdf>();
 const snapshots = new Map<string, ReaderSnapshot>();
 let evictFullTextHook: ((docId: string) => void) | null = null;
+let isFullTextActiveHook: ((docId: string) => boolean) | null = null;
 
 export function registerFullTextEvictor(fn: (docId: string) => void) {
   evictFullTextHook = fn;
+}
+
+export function registerFullTextActiveChecker(fn: (docId: string) => boolean) {
+  isFullTextActiveHook = fn;
 }
 
 export function getWarmPdf(docId: string): WarmPdf | undefined {
@@ -61,7 +66,7 @@ export function setWarmPdf(docId: string, task: PDFLoadingTask, pdf: PDFDocument
     const activeDoc = useTabs.getState().active;
     const activeId = activeDoc.kind === 'doc' ? activeDoc.docId : null;
     const victim = [...warmPdfs.entries()]
-      .filter(([id]) => id !== docId && id !== activeId)
+      .filter(([id]) => id !== docId && id !== activeId && !isFullTextActiveHook?.(id))
       .sort((a, b) => a[1].touchedAt - b[1].touchedAt)[0];
     if (victim) {
       warmPdfs.delete(victim[0]);
@@ -83,6 +88,11 @@ export function releaseWarmPdf(docId: string) {
 
 export function saveReaderSnapshot(docId: string, snap: ReaderSnapshot) {
   snapshots.set(docId, snap);
+}
+
+export function patchReaderSnapshot(docId: string, patch: Partial<ReaderSnapshot>) {
+  const cur = snapshots.get(docId);
+  if (cur) snapshots.set(docId, { ...cur, ...patch });
 }
 
 export function getReaderSnapshot(docId: string): ReaderSnapshot | undefined {

@@ -5,8 +5,9 @@ import { db } from '../../db/db';
 import type { PDFDocumentProxy } from '../../pdf/loader';
 import { useSettings } from '../../store/settings';
 
-const translateCalls: string[][] = [];
+const translateCalls: Array<{ texts: string[]; docId?: string; docTitle?: string }> = [];
 let onFirstBatch!: () => void;
+let translateHook: ((opts?: { docId?: string }) => Promise<void> | void) | null = null;
 
 vi.mock('../translate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../translate')>();
@@ -14,9 +15,10 @@ vi.mock('../translate', async (importOriginal) => {
     ...actual,
     getCachedTranslations: vi.fn(async (texts: string[]) => texts.map(() => '')),
     getCachedTranslationsDetailed: vi.fn(async (texts: string[]) => texts.map(() => ({ result: '', kind: 'miss' as const, manual: false }))),
-    translateBatch: vi.fn(async (texts: string[]) => {
-      translateCalls.push(texts);
+    translateBatch: vi.fn(async (texts: string[], opts?: { docId?: string; docTitle?: string }) => {
+      translateCalls.push({ texts, docId: opts?.docId, docTitle: opts?.docTitle });
       if (translateCalls.length === 1) onFirstBatch?.();
+      await translateHook?.(opts);
       return texts.map(() => '第一页以及第二页包含一个长度足够进行稳定测试的学术句子翻译示例。');
     }),
     cacheWriter: vi.fn(async () => async () => {}),
@@ -39,13 +41,39 @@ vi.mock('../../pdfout/translatePdf', async (importOriginal) => {
   };
 });
 
-import { pauseFullText, resumeFullText, runFullText, stopFullText, waitWhilePaused } from '../fulltext';
+import {
+  evictFullTextSession,
+  getFullTextLiveState,
+  isFullTextActive,
+  pauseFullText,
+  resumeFullText,
+  runFullText,
+  stopAllFullText,
+  stopFullText,
+  waitWhilePaused,
+} from '../fulltext';
 import { useReader } from '../../store/reader';
+import { saveReaderSnapshot } from '../../store/tabs';
 
-describe('full-text translation pause & resume controls', () => {
+async function makeDummyPdfBytes(lines: string[]): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const line of lines) {
+    const page = doc.addPage([400, 400]);
+    page.drawText(line, { x: 40, y: 300, size: 11, font });
+  }
+  return doc.save();
+}
+
+describe('full-text translation pause, resume, and multi-document concurrency', () => {
   beforeEach(async () => {
+    stopAllFullText();
+    evictFullTextSession('doc-pause');
+    evictFullTextSession('doc-a');
+    evictFullTextSession('doc-b');
     translateCalls.length = 0;
     onFirstBatch = () => {};
+    translateHook = null;
     await db.blobs.clear();
     useReader.getState().close();
     useSettings.getState().set({ concurrency: 1, batchSize: 1 });
@@ -106,5 +134,97 @@ describe('full-text translation pause & resume controls', () => {
     await waitWhilePaused(() => true);
     stopFullText();
     expect(useReader.getState().fullTextPaused).toBe(false);
+  });
+
+  it('runs multiple documents concurrently across tab switches without cross-doc bleed or cancellation', async () => {
+    const bytesA = await makeDummyPdfBytes([
+      'Paper A page one contains an academic sentence long enough to translate cleanly.',
+      'Paper A page two contains another academic sentence long enough to translate cleanly.',
+    ]);
+    const bytesB = await makeDummyPdfBytes([
+      'Paper B page one contains an independent sentence long enough to translate cleanly.',
+      'Paper B page two contains another independent sentence long enough to translate cleanly.',
+    ]);
+    await db.blobs.put({ id: 'doc-a', blob: new Blob([bytesA.slice()], { type: 'application/pdf' }) });
+    await db.blobs.put({ id: 'doc-b', blob: new Blob([bytesB.slice()], { type: 'application/pdf' }) });
+
+    const pdfA = { numPages: 2 } as unknown as PDFDocumentProxy;
+    const pdfB = { numPages: 2 } as unknown as PDFDocumentProxy;
+
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((res) => {
+      releaseA = res;
+    });
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((res) => {
+      releaseB = res;
+    });
+    translateHook = async (opts) => {
+      if (opts?.docId === 'doc-a') await gateA;
+      if (opts?.docId === 'doc-b') await gateB;
+    };
+
+    useReader.getState().open('doc-a', 'Paper A', pdfA, 0);
+    const runA = runFullText();
+    await vi.waitFor(() => {
+      expect(translateCalls.some((c) => c.docId === 'doc-a')).toBe(true);
+    });
+    expect(isFullTextActive('doc-a')).toBe(true);
+
+    // Save Paper A's snapshot and switch foreground reader to Paper B without calling stopFullText
+    const snapA = useReader.getState();
+    saveReaderSnapshot('doc-a', {
+      currentPage: snapA.currentPage,
+      scale: snapA.scale,
+      viewMode: snapA.viewMode,
+      sideTab: snapA.sideTab,
+      sideOpen: snapA.sideOpen,
+      pageStates: snapA.pageStates,
+      pageDiags: snapA.pageDiags,
+      paraStates: snapA.paraStates,
+      transVersion: snapA.transVersion,
+    });
+    useReader.getState().open('doc-b', 'Paper B', pdfB, 0);
+    expect(isFullTextActive('doc-a')).toBe(true);
+    expect(useReader.getState().fullTextJobs['doc-a']).toBe('running');
+
+    // Start Paper B's translation concurrently while Paper A is still running in background
+    const runB = runFullText();
+    await vi.waitFor(() => {
+      expect(translateCalls.some((c) => c.docId === 'doc-b')).toBe(true);
+    });
+    expect(useReader.getState().fullTextJobs).toEqual({ 'doc-a': 'running', 'doc-b': 'running' });
+
+    // Pause ONLY Paper B (active doc); Paper A keeps running and completes in the background!
+    pauseFullText();
+    expect(useReader.getState().fullTextJobs).toEqual({ 'doc-a': 'running', 'doc-b': 'paused' });
+    releaseA();
+    await runA;
+    expect(isFullTextActive('doc-a')).toBe(false);
+    expect(useReader.getState().fullTextJobs).toEqual({ 'doc-b': 'paused' });
+
+    // Resume Paper B and let it finish cleanly
+    resumeFullText();
+    releaseB();
+    await runB;
+
+    const callsA = translateCalls.filter((c) => c.docId === 'doc-a');
+    const callsB = translateCalls.filter((c) => c.docId === 'doc-b');
+    expect(callsA.length).toBe(2);
+    expect(callsB.length).toBe(2);
+    expect(callsA.every((c) => c.docTitle === 'Paper A')).toBe(true);
+    expect(callsB.every((c) => c.docTitle === 'Paper B')).toBe(true);
+
+    expect(isFullTextActive('doc-a')).toBe(false);
+    expect(isFullTextActive('doc-b')).toBe(false);
+    expect(useReader.getState().fullTextJobs).toEqual({});
+
+    await vi.waitFor(() => {
+      const liveA = getFullTextLiveState('doc-a');
+      expect(liveA?.pageStates[0]?.status).toBe('done');
+      expect(liveA?.pageStates[1]?.status).toBe('done');
+      expect(useReader.getState().pageStates[0]?.status).toBe('done');
+      expect(useReader.getState().pageStates[1]?.status).toBe('done');
+    });
   });
 });

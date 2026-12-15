@@ -37,7 +37,7 @@ export function TabBar() {
   const closeAll = useTabs((s) => s.closeAll);
   const moveTab = useTabs((s) => s.moveTab);
   const pruneMissing = useTabs((s) => s.pruneMissing);
-  const runningDocId = useReader((s) => (s.fullTextRunning && !s.fullTextPaused ? s.docId : null));
+  const fullTextJobs = useReader((s) => s.fullTextJobs);
   const theme = useSettings((s) => s.theme);
   const sysDark = useSystemDark();
   const isDark = useResolvedDark(theme);
@@ -186,7 +186,9 @@ export function TabBar() {
           const d = docMap.get(t.docId);
           const title = d?.title || t.title;
           const isActive = active.kind === 'doc' && active.docId === t.docId;
-          const isRunning = runningDocId === t.docId;
+          const jobStatus = fullTextJobs[t.docId];
+          const isRunning = jobStatus === 'running';
+          const isPaused = jobStatus === 'paused';
           const tip = [title, d ? authorsShort(d.meta.authors) : '', d?.meta.year].filter(Boolean).join(' · ');
           return (
             <div
@@ -229,6 +231,10 @@ export function TabBar() {
             >
               {isRunning ? (
                 <span className="spinner wtab-spin" title="正在后台翻译" />
+              ) : isPaused ? (
+                <span className="wtab-ico" title="翻译已暂停">
+                  <Icon name="pause" size={12} />
+                </span>
               ) : (
                 <span className="wtab-ico">
                   <Icon name="filePdf" size={13} />
@@ -382,6 +388,7 @@ export function TabBar() {
                     const d = docMap.get(t.docId);
                     const title = d?.title || t.title;
                     const isActive = active.kind === 'doc' && active.docId === t.docId;
+                    const jobStatus = fullTextJobs[t.docId];
                     return (
                       <div
                         key={t.docId}
@@ -391,7 +398,13 @@ export function TabBar() {
                           setMenuOpen(false);
                         }}
                       >
-                        <Icon name="filePdf" size={13} />
+                        {jobStatus === 'running' ? (
+                          <span className="spinner wtab-spin" title="正在后台翻译" />
+                        ) : jobStatus === 'paused' ? (
+                          <Icon name="pause" size={12} />
+                        ) : (
+                          <Icon name="filePdf" size={13} />
+                        )}
                         <span className="tab-popover-title">{title}</span>
                         <button
                           className="wtab-close"
