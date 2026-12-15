@@ -228,7 +228,8 @@ export function LibraryPage() {
     if (!pdfs.length) return;
     const cid = lib.view.kind === 'collection' ? lib.view.id : undefined;
     let lastId = '';
-    let lastTitle = '';
+    let lastLinkedTitle = '';
+    let lastExistingTitle = '';
     let added = 0;
     let linked = 0;
     let alreadyHere = 0;
@@ -237,24 +238,34 @@ export function LibraryPage() {
       try {
         const res = await importPdfFile(pdfs[i], cid);
         lastId = res.docId;
-        lastTitle = res.title;
-        if (!res.duplicate) added++;
-        else if (res.linkedToCollection) linked++;
-        else alreadyHere++;
+        if (!res.duplicate) {
+          added++;
+        } else if (res.linkedToCollection) {
+          linked++;
+          lastLinkedTitle = res.title;
+        } else {
+          alreadyHere++;
+          lastExistingTitle = res.title;
+        }
       } catch (e) {
         alert(`导入 ${pdfs[i].name} 失败：${(e as Error).message}`);
       }
     }
     setBusy('');
     if (lastId) lib.select(lastId);
-    if (added === 0 && linked === 1) {
-      showToast(`「${lastTitle}」已在库中，已关联到当前分类（共享原文与批注）`);
-    } else if (added === 0 && linked > 1) {
+    if (added === 0 && linked === 1 && alreadyHere === 0) {
+      showToast(`「${lastLinkedTitle}」已在库中，已关联到当前分类（共享原文与批注）`);
+    } else if (added === 0 && linked > 0 && alreadyHere === 0) {
       showToast(`已将 ${linked} 篇库中已有文献关联到当前分类（共享原文与批注）`);
     } else if (added === 0 && linked === 0 && alreadyHere > 0) {
-      showToast(`${alreadyHere === 1 ? `「${lastTitle}」` : `${alreadyHere} 篇文献`}${cid ? '已在当前分类中' : '已在文库中'}`);
-    } else if (added > 0 && linked > 0) {
-      showToast(`已导入 ${added} 篇，并将 ${linked} 篇库中已有文献关联到当前分类`);
+      showToast(`${alreadyHere === 1 ? `「${lastExistingTitle}」` : `${alreadyHere} 篇文献`}${cid ? '已在当前分类中' : '已在文库中'}`);
+    } else if (linked > 0 || alreadyHere > 0) {
+      const parts = [
+        added > 0 ? `已导入 ${added} 篇` : '',
+        linked > 0 ? `将 ${linked} 篇已有文献关联到当前分类` : '',
+        alreadyHere > 0 ? `${alreadyHere} 篇${cid ? '已在当前分类中' : '已在文库中'}` : '',
+      ].filter(Boolean);
+      showToast(parts.join('，'));
     }
   };
 
@@ -288,9 +299,10 @@ export function LibraryPage() {
       }
       if (summary.lastDocId) lib.select(summary.lastDocId);
       const parts = [
-        `新增 ${summary.added} 篇 PDF`,
+        summary.added > 0 || (summary.linked === 0 && summary.alreadyHere === 0) ? `新增 ${summary.added} 篇 PDF` : '',
         summary.collectionsCreated > 0 ? `新建 ${summary.collectionsCreated} 个分类` : '',
-        summary.duplicates > 0 ? `${summary.duplicates} 篇已在库中（已关联到对应分类，共享原文与批注）` : '',
+        summary.linked > 0 ? `${summary.linked} 篇已在库中（已关联到对应分类，共享原文与批注）` : '',
+        summary.alreadyHere > 0 ? `${summary.alreadyHere} 篇${parentId || scan.hasFolders ? '已存在且已在对应分类中' : '已在文库中'}` : '',
         summary.ignored > 0 ? `忽略 ${summary.ignored} 个非 PDF` : '',
         summary.failed > 0 ? `${summary.failed} 篇失败` : '',
       ].filter(Boolean);

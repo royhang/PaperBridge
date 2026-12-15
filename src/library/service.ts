@@ -311,6 +311,8 @@ export async function importPdfFile(file: File, collectionId?: string): Promise<
 export interface FolderImportSummary {
   added: number;
   duplicates: number;
+  linked: number;
+  alreadyHere: number;
   collectionsCreated: number;
   failed: number;
   ignored: number;
@@ -366,6 +368,8 @@ export async function importFolderPdfs(
   const doImport = opts.importFile ?? importPdfFile;
   let added = 0;
   let duplicates = 0;
+  let linked = 0;
+  let alreadyHere = 0;
   let failed = 0;
   let lastDocId = '';
 
@@ -379,7 +383,19 @@ export async function importFolderPdfs(
       lastDocId = res.docId;
       if (res.duplicate) {
         duplicates++;
-        if (targetColId) await addToCollection([res.docId], targetColId);
+        if (res.linkedToCollection) {
+          linked++;
+        } else if (targetColId) {
+          const existingDoc = await db.docs.get(res.docId);
+          if (existingDoc && !existingDoc.collectionIds.includes(targetColId)) {
+            await addToCollection([res.docId], targetColId);
+            linked++;
+          } else {
+            alreadyHere++;
+          }
+        } else {
+          alreadyHere++;
+        }
       } else {
         added++;
       }
@@ -392,6 +408,8 @@ export async function importFolderPdfs(
   return {
     added,
     duplicates,
+    linked,
+    alreadyHere,
     collectionsCreated,
     failed,
     ignored: opts.ignoredCount ?? 0,

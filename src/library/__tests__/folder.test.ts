@@ -98,8 +98,15 @@ describe('recursive folder PDF import preserving nested collection hierarchy', (
     const r2 = await importFolderPdfs(scan2.items, { importFile: stubImport });
     expect(r2.added).toBe(0);
     expect(r2.duplicates).toBe(1);
+    expect(r2.linked).toBe(1);
+    expect(r2.alreadyHere).toBe(0);
     expect(r2.collectionsCreated).toBe(1); // Only '新子目录' created!
     const updatedA = await db.docs.get('doc-a.pdf');
     expect(updatedA?.collectionIds).toHaveLength(2);
+
+    const r3 = await importFolderPdfs(scan2.items, { importFile: stubImport });
+    expect(r3.duplicates).toBe(1);
+    expect(r3.linked).toBe(0);
+    expect(r3.alreadyHere).toBe(1);
   });
 });
