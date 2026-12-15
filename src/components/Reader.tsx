@@ -94,7 +94,12 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       useReader.getState().open(docId, doc.title, loaded, clamped, snap, initialViewMode);
       useTabs.getState().updateTab(docId, { title: doc.title, page: clamped });
       if (useTabs.getState().active.kind === 'doc') document.title = `${doc.title} · PaperBridge`;
-      await db.docs.update(docId, { lastOpenedAt: Date.now(), ...(doc.status === 'unread' ? { status: 'reading' as const } : {}) });
+      const openedAt = Date.now();
+      await db.docs.update(docId, {
+        lastOpenedAt: openedAt,
+        updatedAt: openedAt,
+        ...(doc.status === 'unread' ? { status: 'reading' as const } : {}),
+      });
     })().catch((e) => !cancelled && setError(e instanceof Error ? e.message : String(e)));
 
     return () => {

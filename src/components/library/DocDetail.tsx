@@ -2,7 +2,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useRef, useState } from 'react';
 import { db, deleteDocument, type DocRecord, type ReadStatus } from '../../db/db';
 import { formatCitation } from '../../library/citation';
-import { authorsToText, STATUS_LABEL, textToAuthors } from '../../library/format';
+import { authorsToText, formatFullDateTime, STATUS_LABEL, textToAuthors } from '../../library/format';
 import {
   addTags,
   addToCollection,
@@ -453,9 +453,9 @@ export function DocDetail({ doc, onClose }: { doc: DocRecord; onClose: () => voi
                     PDF：{doc.fileName || '—'} · {doc.pageCount} 页 · {(doc.size / 1048576).toFixed(1)} MB
                   </div>
                 )}
+                <div>导入时间：{formatFullDateTime(doc.addedAt) || '—'}</div>
                 <div>
-                  笔记 {noteCount} 条 · 添加于 {new Date(doc.addedAt).toLocaleDateString()}
-                  {doc.lastOpenedAt ? ` · 上次阅读 ${new Date(doc.lastOpenedAt).toLocaleDateString()}` : ''}
+                  最后打开：{doc.lastOpenedAt ? formatFullDateTime(doc.lastOpenedAt) : '尚未打开'} · 笔记 {noteCount} 条
                 </div>
                 <div>元数据来源：{{ pdf: 'PDF 自动识别', crossref: 'Crossref', arxiv: 'arXiv', bibtex: 'BibTeX 导入', manual: '手动编辑' }[doc.metaSource]}</div>
               </div>

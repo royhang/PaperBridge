@@ -4,7 +4,7 @@ import { db, deleteDocument, type Collection, type DocRecord, type ReadStatus } 
 import { formatCitation } from '../../library/citation';
 import { toBibTeXLibrary } from '../../library/bibtex';
 import { scanDataTransfer, type FolderScanResult } from '../../library/folder';
-import { authorName, authorsShort, STATUS_LABEL } from '../../library/format';
+import { authorName, authorsShort, formatFullDateTime, formatShortTime, STATUS_LABEL } from '../../library/format';
 import {
   addTags,
   addToCollection,
@@ -71,7 +71,7 @@ function matchesQuery(d: DocRecord, q: string): boolean {
 }
 
 const sorters: Record<SortKey, (a: DocRecord, b: DocRecord) => number> = {
-  lastOpened: (a, b) => (a.lastOpenedAt || a.addedAt) - (b.lastOpenedAt || b.addedAt),
+  lastOpened: (a, b) => (a.lastOpenedAt || 0) - (b.lastOpenedAt || 0) || a.addedAt - b.addedAt,
   added: (a, b) => a.addedAt - b.addedAt,
   title: (a, b) => a.title.localeCompare(b.title, 'zh'),
   year: (a, b) => (a.meta.year ?? 0) - (b.meta.year ?? 0),
@@ -352,7 +352,7 @@ export function LibraryPage() {
           </button>
         </div>
       )}
-      <div className="lib-body">
+      <div className={`lib-body${selected ? ' has-detail' : ''}`}>
         {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />}
         <Sidebar
           activeDocs={activeDocs}
@@ -427,8 +427,8 @@ export function LibraryPage() {
               onChange={(e) => lib.setSort(e.target.value as SortKey)}
               title="排序"
             >
-              <option value="lastOpened">最近阅读</option>
-              <option value="added">添加时间</option>
+              <option value="lastOpened">最后打开</option>
+              <option value="added">导入时间</option>
               <option value="title">标题</option>
               <option value="year">年份</option>
               <option value="author">第一作者</option>
@@ -573,9 +573,13 @@ export function LibraryPage() {
               <div className="col-year sortable" onClick={() => lib.setSort('year')}>
                 年份{sortArrow('year')}
               </div>
-              <div className="col-status sortable" onClick={() => lib.setSort('lastOpened')}>
-                状态{sortArrow('lastOpened')}
+              <div className="col-time col-added sortable" onClick={() => lib.setSort('added')}>
+                导入时间{sortArrow('added')}
               </div>
+              <div className="col-time col-opened sortable" onClick={() => lib.setSort('lastOpened')}>
+                最后打开{sortArrow('lastOpened')}
+              </div>
+              <div className="col-status">状态</div>
             </div>
           )}
 
@@ -854,6 +858,18 @@ function DocRow({
             {d.meta.venue || '—'}
           </div>
           <div className="col-year hide-sm">{d.meta.year ?? '—'}</div>
+          <div
+            className="col-time col-added hide-sm"
+            title={d.addedAt ? `导入时间：${formatFullDateTime(d.addedAt)}` : undefined}
+          >
+            {formatShortTime(d.addedAt)}
+          </div>
+          <div
+            className="col-time col-opened hide-sm"
+            title={d.lastOpenedAt ? `最后打开：${formatFullDateTime(d.lastOpenedAt)}` : '尚未打开阅读'}
+          >
+            {formatShortTime(d.lastOpenedAt)}
+          </div>
           <div className="col-status">
             <span className={`status-pill ${d.status}`}>{STATUS_LABEL[d.status]}</span>
             <button
@@ -947,6 +963,15 @@ function DocRow({
         </div>
         <div className="doc-sub">
           {[authorsShort(d.meta.authors), d.meta.venue, d.meta.year].filter(Boolean).join(' · ') || d.fileName}
+        </div>
+        <div className="doc-times">
+          <span title={d.addedAt ? `导入时间：${formatFullDateTime(d.addedAt)}` : undefined}>
+            导入 {formatShortTime(d.addedAt)}
+          </span>
+          <span className="dot-sep">·</span>
+          <span title={d.lastOpenedAt ? `最后打开：${formatFullDateTime(d.lastOpenedAt)}` : '尚未打开阅读'}>
+            最后打开 {d.lastOpenedAt ? formatShortTime(d.lastOpenedAt) : '未打开'}
+          </span>
         </div>
         {d.tags.length > 0 && (
           <div className="tag-chips">
