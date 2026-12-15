@@ -352,7 +352,7 @@ export function LibraryPage() {
           </button>
         </div>
       )}
-      <div className={`lib-body${selected ? ' has-detail' : ''}`}>
+      <div className="lib-body">
         {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />}
         <Sidebar
           activeDocs={activeDocs}

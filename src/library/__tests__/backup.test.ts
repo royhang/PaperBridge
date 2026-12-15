@@ -154,7 +154,7 @@ describe('library service', () => {
       importPdfBytes(bytes, 'e.pdf', { collectionId: colE.id }),
       importPdfBytes(bytes, 'f.pdf', { collectionId: colF.id }),
     ]);
-    expect((await db.docs.get(cDoc.id))?.collectionIds).toEqual([colA.id, colE.id, colF.id]);
+    expect((await db.docs.get(cDoc.id))?.collectionIds.slice().sort()).toEqual([colA.id, colE.id, colF.id].sort());
   });
 });
 

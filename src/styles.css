@@ -1713,6 +1713,8 @@ a {
   flex-direction: column;
   position: relative;
   background: var(--bg-elev);
+  container-type: inline-size;
+  container-name: lib-main;
 }
 .lib-main.drop-over::after {
   content: '松开以导入 PDF';
@@ -2237,17 +2239,7 @@ a {
   color: var(--accent);
 }
 
-@media (max-width: 1360px) {
-  .lib-body.has-detail .doc-thead .col-venue,
-  .lib-body.has-detail .doc-tr .col-venue {
-    display: none;
-  }
-  .lib-body.has-detail .doc-thead,
-  .lib-body.has-detail .doc-tr {
-    grid-template-columns: 24px 22px minmax(180px, 1fr) 108px 46px 86px 86px 62px;
-  }
-}
-@media (max-width: 1160px) {
+@container lib-main (max-width: 820px) {
   .doc-thead .col-venue,
   .doc-tr .col-venue {
     display: none;
@@ -2255,6 +2247,28 @@ a {
   .doc-thead,
   .doc-tr {
     grid-template-columns: 24px 22px minmax(180px, 1fr) 108px 46px 86px 86px 62px;
+  }
+}
+@container lib-main (max-width: 690px) {
+  .doc-thead .col-author,
+  .doc-tr .col-author,
+  .doc-thead .col-year,
+  .doc-tr .col-year {
+    display: none;
+  }
+  .doc-thead,
+  .doc-tr {
+    grid-template-columns: 24px 22px minmax(160px, 1fr) 86px 86px 62px;
+  }
+}
+@container lib-main (max-width: 520px) {
+  .doc-thead .col-added,
+  .doc-tr .col-added {
+    display: none;
+  }
+  .doc-thead,
+  .doc-tr {
+    grid-template-columns: 24px 22px minmax(140px, 1fr) 86px 62px;
   }
 }
 @media (max-width: 980px) {
@@ -2269,26 +2283,11 @@ a {
     display: none;
   }
 }
-@media (max-width: 960px) {
-  .doc-thead .col-author,
-  .doc-tr .col-author,
-  .doc-thead .col-year,
-  .doc-tr .col-year {
-    display: none;
-  }
-  .doc-thead,
-  .doc-tr,
-  .lib-body.has-detail .doc-thead,
-  .lib-body.has-detail .doc-tr {
-    grid-template-columns: 24px 22px minmax(160px, 1fr) 86px 86px 62px;
-  }
-}
 @media (max-width: 720px) {
   .lib-side {
     display: none;
   }
-  .doc-tr,
-  .lib-body.has-detail .doc-tr {
+  .doc-tr {
     grid-template-columns: 24px 22px 1fr auto;
   }
   .row-hits {
