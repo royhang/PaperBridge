@@ -2854,6 +2854,15 @@ a {
   font-weight: 600;
   flex: none;
 }
+.doc-multi-col-badge {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--fg-muted);
+  flex: none;
+  white-space: nowrap;
+}
 .ctx-label {
   padding: 4px 10px 2px;
   font-size: 11.5px;

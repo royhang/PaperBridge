@@ -187,7 +187,21 @@ function stripEmpty<T extends object>(o: T): Partial<T> {
 export interface ImportResult {
   docId: string;
   duplicate: boolean;
+  /** true when an existing active library doc was newly linked into the requested collection. */
+  linkedToCollection?: boolean;
   title: string;
+}
+
+/** Add an existing active doc to `collectionId` if not already linked; returns true if modified. */
+async function ensureInCollection(doc: DocRecord, collectionId?: string): Promise<boolean> {
+  if (!collectionId || doc.collectionIds.includes(collectionId)) return false;
+  const fresh = (await db.docs.get(doc.id)) ?? doc;
+  if (fresh.collectionIds.includes(collectionId)) return false;
+  await db.docs.update(fresh.id, {
+    collectionIds: [...fresh.collectionIds, collectionId],
+    updatedAt: Date.now(),
+  });
+  return true;
 }
 
 /** Store PDF bytes on a doc (new or existing metadata-only entry) and index its text. */
@@ -254,7 +268,8 @@ export async function importPdfBytes(
   opts: { meta?: PaperMeta; metaSource?: MetaSource; collectionId?: string } = {},
 ): Promise<ImportResult> {
   const hash = await sha256Hex(buf);
-  const same = await db.docs.where('hash').equals(hash).first();
+  const sameMatches = await db.docs.where('hash').equals(hash).toArray();
+  const same = sameMatches.find((d) => !d.deletedAt) ?? sameMatches[0];
   if (same) {
     if (same.deletedAt) {
       await db.docs.update(same.id, {
@@ -264,7 +279,8 @@ export async function importPdfBytes(
       });
       return { docId: same.id, duplicate: false, title: same.title };
     }
-    return { docId: same.id, duplicate: true, title: same.title };
+    const linkedToCollection = await ensureInCollection(same, opts.collectionId);
+    return { docId: same.id, duplicate: true, linkedToCollection, title: same.title };
   }
   // A metadata-only entry for the same work? Attach the PDF to it instead of duplicating.
   const cnkiGuess = parseCnkiFileName(fileName);
@@ -446,7 +462,10 @@ export async function importFromIdentifier(
     const meta = await lookupArxiv(id.value, opts.signal);
     if (!meta) throw new Error(`arXiv 上找不到 ${id.value}`);
     const dup = await findDuplicate(meta);
-    if (dup?.hasPdf) return { docId: dup.id, duplicate: true, title: dup.title };
+    if (dup?.hasPdf) {
+      const linkedToCollection = await ensureInCollection(dup, opts.collectionId);
+      return { docId: dup.id, duplicate: true, linkedToCollection, title: dup.title };
+    }
     const { buf, fileName } = await downloadPdf(id.pdfUrl!, opts.signal, say);
     say?.('解析 PDF…');
     return importPdfBytes(buf, fileName, { meta, metaSource: 'arxiv', collectionId: opts.collectionId });
@@ -456,7 +475,10 @@ export async function importFromIdentifier(
     const { meta, pdfLinks } = await lookupDoi(id.value, opts.signal);
     if (!meta) throw new Error(`Crossref 上找不到 DOI ${id.value}`);
     const dup = await findDuplicate(meta);
-    if (dup?.hasPdf) return { docId: dup.id, duplicate: true, title: dup.title };
+    if (dup?.hasPdf) {
+      const linkedToCollection = await ensureInCollection(dup, opts.collectionId);
+      return { docId: dup.id, duplicate: true, linkedToCollection, title: dup.title };
+    }
     // arXiv version is the most reliable open PDF
     const pdfUrls = [...(meta.arxivId ? [`https://arxiv.org/pdf/${meta.arxivId}`] : []), ...pdfLinks];
     for (const u of pdfUrls) {
@@ -468,7 +490,10 @@ export async function importFromIdentifier(
         if ((e as Error).name === 'AbortError') throw e;
       }
     }
-    if (dup) return { docId: dup.id, duplicate: true, title: dup.title };
+    if (dup) {
+      const linkedToCollection = await ensureInCollection(dup, opts.collectionId);
+      return { docId: dup.id, duplicate: true, linkedToCollection, title: dup.title };
+    }
     const doc = newDoc(meta, 'crossref', { collectionIds: opts.collectionId ? [opts.collectionId] : [] });
     await db.docs.add(doc);
     return { docId: doc.id, duplicate: false, title: doc.title, note: '没有找到可直接下载的 PDF，已创建题录条目，可稍后手动附加 PDF。' };
@@ -504,31 +529,41 @@ export async function fetchPdfForDoc(docId: string, signal?: AbortSignal, onProg
   return false;
 }
 
-export async function importBibTeXText(text: string, collectionId?: string): Promise<{ added: number; skipped: number }> {
+export async function importBibTeXText(text: string, collectionId?: string): Promise<{ added: number; linked: number; skipped: number }> {
   const entries = parseBibTeX(text);
   let added = 0;
+  let linked = 0;
   let skipped = 0;
   for (const e of entries) {
-    if (await findDuplicate(e.meta)) {
-      skipped++;
+    const dup = await findDuplicate(e.meta);
+    if (dup) {
+      if (await ensureInCollection(dup, collectionId)) linked++;
+      else skipped++;
       continue;
     }
     await db.docs.add(newDoc(e.meta, 'bibtex', { collectionIds: collectionId ? [collectionId] : [] }));
     added++;
   }
-  return { added, skipped };
+  return { added, linked, skipped };
 }
 
 /** Import CNKI (GB/T 7714, NoteExpress, EndNote, RIS, RefWorks) or BibTeX references. */
-export async function importReferencesText(text: string, collectionId?: string): Promise<{ added: number; skipped: number; docIds: string[] }> {
+export async function importReferencesText(text: string, collectionId?: string): Promise<{ added: number; linked: number; skipped: number; docIds: string[] }> {
   const entries = parseReferences(text);
   if (!entries.length) throw new Error('未能识别出有效的题录格式（支持知网 GB/T 7714、NoteExpress、EndNote、RIS、RefWorks 与 BibTeX）');
   let added = 0;
+  let linked = 0;
   let skipped = 0;
   const docIds: string[] = [];
   for (const e of entries) {
-    if (await findDuplicate(e.meta)) {
-      skipped++;
+    const dup = await findDuplicate(e.meta);
+    if (dup) {
+      if (await ensureInCollection(dup, collectionId)) {
+        linked++;
+        docIds.push(dup.id);
+      } else {
+        skipped++;
+      }
       continue;
     }
     const doc = newDoc(e.meta, 'bibtex', {
@@ -539,7 +574,7 @@ export async function importReferencesText(text: string, collectionId?: string):
     docIds.push(doc.id);
     added++;
   }
-  return { added, skipped, docIds };
+  return { added, linked, skipped, docIds };
 }
 
 export interface ConnectorSavePayload {

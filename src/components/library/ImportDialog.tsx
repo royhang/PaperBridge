@@ -14,6 +14,18 @@ interface Line {
   docId?: string;
 }
 
+function formatRefImportMsg(r: { added: number; linked: number; skipped: number }): string {
+  if (r.added === 0 && r.linked > 0 && r.skipped === 0) {
+    return `✓ 已将 ${r.linked} 条库中已有文献关联到当前分类（共享原文与批注）。`;
+  }
+  const parts = [
+    r.added > 0 ? `新增 ${r.added} 条` : '',
+    r.linked > 0 ? `关联已有文献 ${r.linked} 条到当前分类（共享原文与批注）` : '',
+    r.skipped > 0 ? `跳过 ${r.skipped} 条重复` : '',
+  ].filter(Boolean);
+  return parts.length ? `✓ ${parts.join('，')}。` : '✓ 已导入 0 条。';
+}
+
 export function ImportDialog({
   collectionId,
   collections = [],
@@ -25,7 +37,7 @@ export function ImportDialog({
   collectionId?: string;
   collections?: Collection[];
   onFiles: (f: File[]) => void;
-  onFolderScan: (scan: Promise<FolderScanResult>, parentCollectionId: string | null) => void;
+  onFolderScan: (scan: Promise<FolderScanResult>, parentCollectionId?: string | null) => void;
   onClose: () => void;
   onImported: (docId: string) => void;
 }) {
@@ -70,8 +82,18 @@ export function ImportDialog({
             setLines([...state]);
           },
         });
-        state[i] = { ...state[i], state: r.duplicate ? 'dup' : 'ok', text: r.duplicate ? `已在库中：${r.title}` : `${r.title}${r.note ? `（${r.note}）` : ''}`, docId: r.docId };
-        if (!r.duplicate) onImported(r.docId);
+        const linked = r.duplicate && r.linkedToCollection;
+        state[i] = {
+          ...state[i],
+          state: r.duplicate && !linked ? 'dup' : 'ok',
+          text: linked
+            ? `已在库中，已关联到当前分类（共享原文与批注）：${r.title}`
+            : r.duplicate
+              ? `${collectionId ? '已在当前分类中' : '已在库中'}：${r.title}`
+              : `${r.title}${r.note ? `（${r.note}）` : ''}`,
+          docId: r.docId,
+        };
+        if (!r.duplicate || linked) onImported(r.docId);
       } catch (e) {
         if ((e as Error).name === 'AbortError') break;
         state[i] = { ...state[i], state: 'error', text: (e as Error).message };
@@ -135,7 +157,7 @@ export function ImportDialog({
                 onDrop={(e) => {
                   e.preventDefault();
                   const scan = scanDataTransfer(e.dataTransfer);
-                  onFolderScan(scan, folderTargetId || null);
+                  onFolderScan(scan, folderTargetId || undefined);
                   onClose();
                 }}
               >
@@ -259,7 +281,7 @@ export function ImportDialog({
                     setBibMsg('');
                     try {
                       const r = await importReferencesText(bibText, collectionId);
-                      setBibMsg(`✓ 已导入 ${r.added} 条${r.skipped ? `，跳过 ${r.skipped} 条重复` : ''}。`);
+                      setBibMsg(formatRefImportMsg(r));
                       setBibText('');
                       if (r.docIds[0]) onImported(r.docIds[0]);
                     } catch (err) {
@@ -288,7 +310,7 @@ export function ImportDialog({
                   setBibMsg('');
                   try {
                     const r = await importReferencesText(await f.text(), collectionId);
-                    setBibMsg(`✓ 已导入 ${r.added} 条${r.skipped ? `，跳过 ${r.skipped} 条重复` : ''}。`);
+                    setBibMsg(formatRefImportMsg(r));
                     if (r.docIds[0]) onImported(r.docIds[0]);
                   } catch (err) {
                     setBibMsg(`导入失败：${(err as Error).message}`);

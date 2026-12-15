@@ -1,8 +1,18 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, describe, expect, it } from 'vitest';
-import { db, uid, type DocRecord } from '../../db/db';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { db, sha256Hex, uid, type DocRecord } from '../../db/db';
 import { exportLibrary, importLibrary } from '../backup';
-import { addTags, addToCollection, createCollection, deleteCollection, findDuplicate, importBibTeXText } from '../service';
+import {
+  addTags,
+  addToCollection,
+  createCollection,
+  deleteCollection,
+  findDuplicate,
+  importBibTeXText,
+  importFromIdentifier,
+  importPdfBytes,
+  importReferencesText,
+} from '../service';
 
 function doc(over: Partial<DocRecord> = {}): DocRecord {
   const id = uid();
@@ -30,6 +40,10 @@ function doc(over: Partial<DocRecord> = {}): DocRecord {
 
 beforeEach(async () => {
   await Promise.all(db.tables.map((t) => t.clear()));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe('library service', () => {
@@ -63,10 +77,71 @@ describe('library service', () => {
   title={Attention Is All You Need}, author={Vaswani, Ashish and Shazeer, Noam}, year={2017}, eprint={1706.03762}}
 @article{devlin2019, title={{BERT}: Pre-training of Deep Bidirectional Transformers}, author={Devlin, Jacob}, journal={NAACL}, year={2019}}`;
     const r = await importBibTeXText(bib);
-    expect(r).toEqual({ added: 1, skipped: 1 });
+    expect(r).toEqual({ added: 1, linked: 0, skipped: 1 });
     const bert = await db.docs.filter((d) => d.title.includes('BERT')).first();
     expect(bert?.hasPdf).toBe(false);
     expect(bert?.metaSource).toBe('bibtex');
+  });
+
+  it('links existing PDF doc into target collection on duplicate import without duplicating record', async () => {
+    const colA = await createCollection('A');
+    const colB = await createCollection('B');
+    const bytes = new TextEncoder().encode('%PDF-1.4\nhello paperbridge').buffer;
+    const hash = await sha256Hex(bytes);
+    const existing = doc({ hash, collectionIds: [colA.id] });
+    await db.docs.add(existing);
+
+    const r1 = await importPdfBytes(bytes, 'copy.pdf', { collectionId: colB.id });
+    expect(r1).toEqual({ docId: existing.id, duplicate: true, linkedToCollection: true, title: existing.title });
+    expect(await db.docs.count()).toBe(1);
+    expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id]);
+
+    const r2 = await importPdfBytes(bytes, 'copy.pdf', { collectionId: colB.id });
+    expect(r2).toEqual({ docId: existing.id, duplicate: true, linkedToCollection: false, title: existing.title });
+    expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id]);
+  });
+
+  it('links existing docs into target collection on BibTeX / reference / DOI re-import', async () => {
+    const colA = await createCollection('A');
+    const colB = await createCollection('B');
+    const existing = doc({
+      collectionIds: [colA.id],
+      meta: { ...doc().meta, doi: '10.1000/test-link' },
+    });
+    await db.docs.add(existing);
+
+    const bib = `@inproceedings{vaswani2017,
+  title={Attention Is All You Need}, author={Vaswani, Ashish}, year={2017}, eprint={1706.03762}}`;
+    expect(await importBibTeXText(bib, colB.id)).toEqual({ added: 0, linked: 1, skipped: 0 });
+    expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id]);
+    expect(await importBibTeXText(bib, colB.id)).toEqual({ added: 0, linked: 0, skipped: 1 });
+
+    const colC = await createCollection('C');
+    const refRes = await importReferencesText(bib, colC.id);
+    expect(refRes).toEqual({ added: 0, linked: 1, skipped: 0, docIds: [existing.id] });
+    expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id, colC.id]);
+    expect(await importReferencesText(bib, colC.id)).toEqual({ added: 0, linked: 0, skipped: 1, docIds: [] });
+
+    const colD = await createCollection('D');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            message: {
+              DOI: '10.1000/test-link',
+              title: ['Attention Is All You Need'],
+              type: 'journal-article',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+    const doiRes = await importFromIdentifier('10.1000/test-link', { collectionId: colD.id });
+    expect(doiRes).toEqual({ docId: existing.id, duplicate: true, linkedToCollection: true, title: existing.title });
+    expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id, colC.id, colD.id]);
+    expect(await db.docs.count()).toBe(1);
   });
 });
 
