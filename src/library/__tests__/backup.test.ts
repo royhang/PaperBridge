@@ -142,6 +142,19 @@ describe('library service', () => {
     expect(doiRes).toEqual({ docId: existing.id, duplicate: true, linkedToCollection: true, title: existing.title });
     expect((await db.docs.get(existing.id))?.collectionIds).toEqual([colA.id, colB.id, colC.id, colD.id]);
     expect(await db.docs.count()).toBe(1);
+
+    // Concurrent re-imports into two distinct collections preserve both links via Dexie rw tx
+    const colE = await createCollection('E');
+    const colF = await createCollection('F');
+    const bytes = new TextEncoder().encode('%PDF-1.4\nconcurrent test').buffer;
+    const h = await sha256Hex(bytes);
+    const cDoc = doc({ hash: h, collectionIds: [colA.id] });
+    await db.docs.add(cDoc);
+    await Promise.all([
+      importPdfBytes(bytes, 'e.pdf', { collectionId: colE.id }),
+      importPdfBytes(bytes, 'f.pdf', { collectionId: colF.id }),
+    ]);
+    expect((await db.docs.get(cDoc.id))?.collectionIds).toEqual([colA.id, colE.id, colF.id]);
   });
 });
 

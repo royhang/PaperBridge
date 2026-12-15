@@ -192,16 +192,18 @@ export interface ImportResult {
   title: string;
 }
 
-/** Add an existing active doc to `collectionId` if not already linked; returns true if modified. */
+/** Add an existing active doc to `collectionId` transactionally; returns true if modified. */
 async function ensureInCollection(doc: DocRecord, collectionId?: string): Promise<boolean> {
   if (!collectionId || doc.collectionIds.includes(collectionId)) return false;
-  const fresh = (await db.docs.get(doc.id)) ?? doc;
-  if (fresh.collectionIds.includes(collectionId)) return false;
-  await db.docs.update(fresh.id, {
-    collectionIds: [...fresh.collectionIds, collectionId],
-    updatedAt: Date.now(),
+  return db.transaction('rw', db.docs, async () => {
+    const fresh = await db.docs.get(doc.id);
+    if (!fresh || fresh.deletedAt || fresh.collectionIds.includes(collectionId)) return false;
+    const updated = await db.docs.update(fresh.id, {
+      collectionIds: [...fresh.collectionIds, collectionId],
+      updatedAt: Date.now(),
+    });
+    return updated > 0;
   });
-  return true;
 }
 
 /** Store PDF bytes on a doc (new or existing metadata-only entry) and index its text. */
