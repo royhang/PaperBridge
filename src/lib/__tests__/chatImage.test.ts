@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../providers/types';
 import {
+  computePdfCropRenderPlan,
   computeScaledDimensions,
   formatChatErrorWithVisionHint,
   imageDataUrl,
@@ -27,6 +28,24 @@ describe('chatImage helpers', () => {
     expect(computeScaledDimensions(800, 600, 1600)).toEqual({ width: 800, height: 600 });
     expect(computeScaledDimensions(3200, 1600, 1600)).toEqual({ width: 1600, height: 800 });
     expect(computeScaledDimensions(1000, 2000, 1600)).toEqual({ width: 800, height: 1600 });
+  });
+
+  it('computes offscreen PDF crop scale without clipping large posters or wide tables', () => {
+    expect(computePdfCropRenderPlan(300, 200)).toEqual({ renderScale: 3, width: 900, height: 600 });
+    const medium = computePdfCropRenderPlan(700, 500);
+    expect(medium.width).toBe(1600);
+    expect(medium.height).toBe(1143);
+    expect(medium.renderScale).toBeCloseTo(1600 / 700, 4);
+
+    const wide = computePdfCropRenderPlan(2000, 1200);
+    expect(wide.renderScale).toBeCloseTo(0.8, 4);
+    expect(wide.width).toBe(1600);
+    expect(wide.height).toBe(960);
+
+    const largeTable = computePdfCropRenderPlan(1400, 900);
+    expect(largeTable.renderScale).toBeCloseTo(1600 / 1400, 4);
+    expect(largeTable.width).toBe(1600);
+    expect(largeTable.height).toBe(1029);
   });
 
   it('parses and reconstructs image data URLs', () => {

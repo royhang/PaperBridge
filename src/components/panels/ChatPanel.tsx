@@ -152,6 +152,7 @@ export function ChatPanel() {
     const history = [...messages, userMsg];
     const id = chat?.id ?? uid();
     let out = '';
+    let requestHasImages = attached.length > 0;
     setStreaming('');
     if (!overrideImages) setPendingImages([]);
     setInput('');
@@ -185,6 +186,7 @@ export function ChatPanel() {
       }
       ctrl.signal.throwIfAborted();
       const apiHistory = prepareMultimodalHistory(history.slice(-20));
+      requestHasImages = apiHistory.some((m) => !!m.images?.length);
       const mode = s.chatMode ?? 'extended';
       const system = buildChatSystemPrompt({
         template: s.prompts.chatSystem,
@@ -192,7 +194,7 @@ export function ChatPanel() {
         title,
         mode,
         paperContext,
-        hasImages: apiHistory.some((m) => !!m.images?.length),
+        hasImages: requestHasImages,
       });
       for await (const d of llm.provider.chat({
         messages: [{ role: 'system', content: system }, ...apiHistory],
@@ -204,7 +206,7 @@ export function ChatPanel() {
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        setError(formatChatErrorWithVisionHint(describeError(e), attached.length > 0));
+        setError(formatChatErrorWithVisionHint(describeError(e), requestHasImages));
       }
     } finally {
       // update (not put): if the chat was deleted meanwhile it stays deleted

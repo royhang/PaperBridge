@@ -72,6 +72,25 @@ export function computeScaledDimensions(
   };
 }
 
+/**
+ * Compute offscreen PDF render scale and pixel bounds for a cropped PDF-point box.
+ * Avoids forcing a 1.5x minimum floor so large/wide pages scale down cleanly instead of clipping at `maxDim`.
+ */
+export function computePdfCropRenderPlan(
+  cropPdfW: number,
+  cropPdfH: number,
+  maxDim = MAX_CHAT_IMAGE_DIM,
+): { renderScale: number; width: number; height: number } {
+  const safeW = Math.max(1, cropPdfW);
+  const safeH = Math.max(1, cropPdfH);
+  const renderScale = Math.min(3, maxDim / Math.max(safeW, safeH));
+  return {
+    renderScale,
+    width: Math.max(1, Math.min(maxDim, Math.round(safeW * renderScale))),
+    height: Math.max(1, Math.min(maxDim, Math.round(safeH * renderScale))),
+  };
+}
+
 export function parseImageDataUrl(dataUrl: string): Pick<ChatImage, 'mimeType' | 'data'> | null {
   const m = DATA_URL_RE.exec(dataUrl.trim());
   if (!m) return null;
@@ -181,10 +200,7 @@ export async function capturePdfRegion(opts: {
       const baseVp = page.getViewport({ scale: 1 });
       const cropPdfW = Math.max(1, rect.w * baseVp.width);
       const cropPdfH = Math.max(1, rect.h * baseVp.height);
-      const desiredScale = MAX_CHAT_IMAGE_DIM / Math.max(cropPdfW, cropPdfH);
-      const renderScale = Math.max(1.5, Math.min(3, desiredScale));
-      const outW = Math.max(1, Math.min(MAX_CHAT_IMAGE_DIM, Math.round(cropPdfW * renderScale)));
-      const outH = Math.max(1, Math.min(MAX_CHAT_IMAGE_DIM, Math.round(cropPdfH * renderScale)));
+      const { renderScale, width: outW, height: outH } = computePdfCropRenderPlan(cropPdfW, cropPdfH);
       const offsetX = -Math.round(rect.x * baseVp.width * renderScale);
       const offsetY = -Math.round(rect.y * baseVp.height * renderScale);
       const cropVp = page.getViewport({ scale: renderScale, offsetX, offsetY });
