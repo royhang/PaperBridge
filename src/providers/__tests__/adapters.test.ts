@@ -158,6 +158,68 @@ describe('LLM adapters', () => {
       generationConfig: { temperature: 0, maxOutputTokens: 50 },
     });
   });
+
+  it('serializes multimodal image attachments across OpenAI, Anthropic, and Gemini without breaking text-only turns', async () => {
+    const img = { mimeType: 'image/jpeg' as const, data: 'QUJDRA==' };
+    const multimodalMessages: ChatMessage[] = [
+      { role: 'system', content: 'Analyze carefully.' },
+      { role: 'user', content: 'Text only turn' },
+      { role: 'assistant', content: 'OK' },
+      { role: 'user', content: 'Explain Figure 1', images: [img] },
+    ];
+
+    const openai = mockedProvider('openai', { model: 'gpt-4o' });
+    if (openai.provider.type !== 'llm') throw new Error('Expected LLM provider');
+    openai.fetch.mockResolvedValueOnce(response('data: [DONE]'));
+    await expect(collect(openai.provider.chat({ messages: multimodalMessages, signal: openai.signal }))).resolves.toEqual([]);
+    const openaiBody = JSON.parse(String(openai.fetch.mock.calls[0][1]?.body));
+    expect(openaiBody.messages).toEqual([
+      { role: 'system', content: 'Analyze carefully.' },
+      { role: 'user', content: 'Text only turn' },
+      { role: 'assistant', content: 'OK' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Explain Figure 1' },
+          { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,QUJDRA==' } },
+        ],
+      },
+    ]);
+
+    const anthropic = mockedProvider('anthropic', { model: 'claude-sonnet-5-5' });
+    if (anthropic.provider.type !== 'llm') throw new Error('Expected LLM provider');
+    anthropic.fetch.mockResolvedValueOnce(response(event({ type: 'message_stop' }, 'message_stop')));
+    await expect(collect(anthropic.provider.chat({ messages: multimodalMessages, signal: anthropic.signal }))).resolves.toEqual([]);
+    const anthropicBody = JSON.parse(String(anthropic.fetch.mock.calls[0][1]?.body));
+    expect(anthropicBody.messages).toEqual([
+      { role: 'user', content: 'Text only turn' },
+      { role: 'assistant', content: 'OK' },
+      {
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'QUJDRA==' } },
+          { type: 'text', text: 'Explain Figure 1' },
+        ],
+      },
+    ]);
+
+    const gemini = mockedProvider('gemini', { model: 'gemini-2.5-flash' });
+    if (gemini.provider.type !== 'llm') throw new Error('Expected LLM provider');
+    gemini.fetch.mockResolvedValueOnce(response(event({ candidates: [{ content: { parts: [{ text: 'done' }] } }] })));
+    await expect(collect(gemini.provider.chat({ messages: multimodalMessages, signal: gemini.signal }))).resolves.toEqual(['done']);
+    const geminiBody = JSON.parse(String(gemini.fetch.mock.calls[0][1]?.body));
+    expect(geminiBody.contents).toEqual([
+      { role: 'user', parts: [{ text: 'Text only turn' }] },
+      { role: 'model', parts: [{ text: 'OK' }] },
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'image/jpeg', data: 'QUJDRA==' } },
+          { text: 'Explain Figure 1' },
+        ],
+      },
+    ]);
+  });
 });
 
 describe('translation adapters', () => {

@@ -11,10 +11,19 @@ export function createGeminiProvider(cfg: ProviderConfig, ctx: ProviderContext):
     type: 'llm',
     async *chat({ messages, signal, temperature, maxTokens }) {
       const system = messages.filter(({ role }) => role === 'system').map(({ content }) => ({ text: content }));
-      const contents = messages.filter(({ role }) => role !== 'system').map(({ role, content }) => ({
-        role: role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: content }],
-      }));
+      const contents = messages.filter(({ role }) => role !== 'system').map((m) => {
+        const parts: Array<
+          | { inlineData: { mimeType: string; data: string } }
+          | { text: string }
+        > = (m.images ?? []).map((img) => ({
+          inlineData: { mimeType: img.mimeType, data: img.data },
+        }));
+        if (m.content || parts.length === 0) parts.push({ text: m.content });
+        return {
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts,
+        };
+      });
       const headers = new Headers({ 'content-type': 'application/json', 'x-goog-api-key': cfg.apiKey });
       new Headers(cfg.extraHeaders).forEach((value, name) => headers.set(name, value));
 

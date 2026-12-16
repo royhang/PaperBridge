@@ -13,6 +13,7 @@ import { computeCanvasDpr, viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
 import { InkLayer } from './InkLayer';
+import { CropLayer } from './CropLayer';
 
 interface Size {
   w: number;
@@ -322,7 +323,8 @@ export function PdfView() {
   // ---- text selection → floating toolbar (mouse + iPadOS touch / Apple Pencil selectionchange)
   const readSelection = useCallback(
     (triggerAuto = true) => {
-      if (useReader.getState().inkTool !== 'none') return;
+      const st = useReader.getState();
+      if (st.inkTool !== 'none' || st.cropMode) return;
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
         setSelection(null);
@@ -597,6 +599,7 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
       )}
       <div ref={textRef} />
       <InkLayer docId={docId} pageIndex={index} layer="original" width={w} height={h} scale={scale} strokes={inks} />
+      <CropLayer pdf={pdf} pageIndex={index} layer="original" canvasHolderRef={canvasHolder} />
       {visible && <ParagraphLayer pdf={pdf} docId={docId} index={index} scale={scale} />}
     </div>
   );
@@ -876,6 +879,7 @@ const TransPageView = memo(function TransPageView({
       <PinnedSelectionLayer index={index} layer="translated" />
       <div ref={textRef} />
       <InkLayer docId={docId} pageIndex={index} layer="translated" disabled={!bytes && !showOriginal} width={w} height={h} scale={scale} strokes={inks} />
+      <CropLayer pageIndex={index} layer="translated" disabled={!bytes && !showOriginal} canvasHolderRef={canvasHolder} />
       {(bytes || showOriginal) && !rendered && <div className="page-loading">{index + 1}</div>}
       {!bytes && !showOriginal && (
         <div className="trans-status">

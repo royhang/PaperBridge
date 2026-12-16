@@ -16,6 +16,11 @@ export const CHAT_MODE_PROMPTS: Record<ChatMode, string> = {
 - Do NOT extrapolate or add outside background assumptions. If the text does not contain the answer, explicitly say so and briefly note the closest related facts it does mention (if any).`,
 };
 
+const IMAGE_GROUNDING_NOTE = `Visual figure/table analysis rules:
+- One or more cropped images (figures, architecture diagrams, plots, or tables) from the paper are attached. Inspect the visual details carefully alongside the paper text.
+- Cite exact visible module names, arrows, axes, legends, metrics, and table numbers when relevant.
+- If any small text or number in the crop is blurry or illegible, state that clearly rather than guessing.`;
+
 /** Assemble the Q&A system prompt for the selected mode and attach optional paper context. */
 export function buildChatSystemPrompt(opts: {
   template?: string;
@@ -23,9 +28,11 @@ export function buildChatSystemPrompt(opts: {
   title: string;
   mode: ChatMode;
   paperContext?: string;
+  hasImages?: boolean;
 }): string {
   const raw = opts.template?.trim() ? normalizeChatSystem(opts.template) : DEFAULT_PROMPTS.chatSystem;
   const vars: Record<string, string> = { to: opts.to, title: opts.title };
   const base = raw.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? '');
-  return `${base}\n\n${CHAT_MODE_PROMPTS[opts.mode]}${opts.paperContext ?? ''}`;
+  const visual = opts.hasImages ? `\n\n${IMAGE_GROUNDING_NOTE}` : '';
+  return `${base}\n\n${CHAT_MODE_PROMPTS[opts.mode]}${visual}${opts.paperContext ?? ''}`;
 }

@@ -67,9 +67,20 @@ export const LANGUAGES: { code: LangCode; label: string }[] = [
   { code: 'it', label: 'Italiano' },
 ];
 
+export interface ChatImage {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  /** Raw base64 string without `data:...;base64,` prefix. */
+  data: string;
+  pageIndex?: number;
+  layer?: 'original' | 'translated';
+  width?: number;
+  height?: number;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: ChatImage[];
 }
 
 export interface ChatRequest {

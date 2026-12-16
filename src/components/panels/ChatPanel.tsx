@@ -1,11 +1,19 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { db, uid, type ChatRecord } from '../../db/db';
 import { openSettings } from '../../lib/nav';
 import { buildPaperContext, type PageText } from '../../lib/bm25';
+import {
+  FIGURE_QUICK_PROMPTS,
+  MAX_PENDING_IMAGES,
+  encodeImageFile,
+  formatChatErrorWithVisionHint,
+  imageDataUrl,
+  prepareMultimodalHistory,
+} from '../../lib/chatImage';
 import { buildChatSystemPrompt, CHAT_MODE_TEMPERATURE } from '../../lib/chatPrompt';
 import { getDocumentPages } from '../../pdf/loader';
-import type { ChatMessage } from '../../providers/types';
+import type { ChatImage, ChatMessage } from '../../providers/types';
 import { describeError, getChatLLM, langLabel } from '../../services/translate';
 import { useReader } from '../../store/reader';
 import { useSettings } from '../../store/settings';
@@ -29,12 +37,34 @@ export function ChatPanel() {
   const title = useReader((s) => s.title);
   const chatMode = useSettings((s) => s.chatMode);
   const setSettings = useSettings((s) => s.set);
+  const cropMode = useReader((s) => s.cropMode);
+  const toggleCropMode = useReader((s) => s.toggleCropMode);
   const chats = useLiveQuery(
     () => (docId ? db.chats.where('docId').equals(docId).reverse().sortBy('updatedAt') : []),
     [docId],
   );
   const [chatId, setChatId] = useState<string | null>(null);
   const [input, setInput] = useState('');
+  const [pendingState, setPendingState] = useState<{ docId: string | null; images: ChatImage[] }>({ docId: null, images: [] });
+  const [previewState, setPreviewState] = useState<{ docId: string | null; img: ChatImage } | null>(null);
+  const pendingImages = pendingState.docId === docId ? pendingState.images : [];
+  const previewImg = previewState && previewState.docId === docId ? previewState.img : null;
+  const setPendingImages = useCallback(
+    (updater: ChatImage[] | ((prev: ChatImage[]) => ChatImage[])) => {
+      setPendingState((s) => {
+        const base = s.docId === docId ? s.images : [];
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        return { docId, images: next };
+      });
+    },
+    [docId],
+  );
+  const setPreviewImg = useCallback(
+    (img: ChatImage | null) => {
+      setPreviewState(img ? { docId, img } : null);
+    },
+    [docId],
+  );
   const [streaming, setStreaming] = useState<string | null>(null);
   const [error, setError] = useState('');
   /** Whether to attach paper context (full text for normal papers, auto BM25 retrieval for 100+ page PDFs). */
@@ -44,9 +74,19 @@ export function ChatPanel() {
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const docPagesRef = useRef<{ docId: string; pages: PageText[] } | null>(null);
+  const sendRef = useRef<(text: string, forceFullText?: boolean, overrideImages?: ChatImage[]) => Promise<void>>(async () => {});
 
   const chat: ChatRecord | undefined = chats?.find((c) => c.id === chatId) ?? (chatId === null ? chats?.[0] : undefined);
   const messages = chat?.messages ?? [];
+
+  useEffect(() => {
+    if (!previewImg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewImg(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewImg, setPreviewImg]);
 
   useEffect(() => {
     let alive = true;
@@ -54,8 +94,25 @@ export function ChatPanel() {
       if (!alive) return;
       const h = useReader.getState().handoff;
       if (h?.target !== 'chat') return;
-      setInput((v) => `> ${h.text.replace(/\n/g, '\n> ')}\n\n${v}`);
       useReader.getState().consumeHandoff();
+      if (h.image) {
+        const img = h.image;
+        if (h.autoSend && h.text.trim() && !ctrlRef.current) {
+          void sendRef.current(h.text, undefined, [img]);
+          return;
+        }
+        setPendingState((s) => {
+          const activeDocId = useReader.getState().docId;
+          const base = s.docId === activeDocId ? s.images : [];
+          return { docId: activeDocId, images: [...base, img].slice(-MAX_PENDING_IMAGES) };
+        });
+        if (h.text) {
+          setInput((v) => (v.trim() ? v : h.text));
+        }
+        setTimeout(() => inputRef.current?.focus(), 0);
+        return;
+      }
+      setInput((v) => `> ${h.text.replace(/\n/g, '\n> ')}\n\n${v}`);
       setTimeout(() => inputRef.current?.focus(), 0);
     };
     const unsub = useReader.subscribe(apply);
@@ -72,9 +129,11 @@ export function ChatPanel() {
 
   useEffect(() => () => ctrlRef.current?.abort(), []);
 
-  const send = async (text: string, forceFullText?: boolean) => {
+  const send = async (text: string, forceFullText?: boolean, overrideImages?: ChatImage[]) => {
+    const attached = overrideImages ?? pendingImages;
+    const trimmed = text.trim();
     // Synchronous lock: the controller is claimed before the first await.
-    if (!docId || !pdf || !text.trim() || ctrlRef.current) return;
+    if (!docId || !pdf || (!trimmed && attached.length === 0) || ctrlRef.current) return;
     setError('');
     let llm;
     try {
@@ -88,17 +147,19 @@ export function ChatPanel() {
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
     const s = useSettings.getState();
-    const userMsg: ChatMessage = { role: 'user', content: text.trim() };
+    const finalText = trimmed || '请结合论文内容详细解读这张图表。';
+    const userMsg: ChatMessage = attached.length ? { role: 'user', content: finalText, images: attached } : { role: 'user', content: finalText };
     const history = [...messages, userMsg];
     const id = chat?.id ?? uid();
     let out = '';
     setStreaming('');
+    if (!overrideImages) setPendingImages([]);
     setInput('');
     try {
       await db.chats.put({
         id,
         docId,
-        title: chat?.title ?? text.trim().slice(0, 40),
+        title: chat?.title ?? finalText.slice(0, 40),
         messages: history,
         updatedAt: Date.now(),
       });
@@ -116,13 +177,14 @@ export function ChatPanel() {
           .join('\n');
         const built = buildPaperContext(docPagesRef.current.pages, {
           query: recentQuery,
-          currentPage: useReader.getState().currentPage + 1,
+          currentPage: (attached[0]?.pageIndex ?? useReader.getState().currentPage) + 1,
           fullLimit: CONTEXT_CHARS,
         });
         setContextMeta({ mode: built.mode, usedChars: built.usedChars, selected: built.selectedPages.length, total: built.totalPages });
         paperContext = `\n\n<paper>\n${built.context}\n</paper>`;
       }
       ctrl.signal.throwIfAborted();
+      const apiHistory = prepareMultimodalHistory(history.slice(-20));
       const mode = s.chatMode ?? 'extended';
       const system = buildChatSystemPrompt({
         template: s.prompts.chatSystem,
@@ -130,9 +192,10 @@ export function ChatPanel() {
         title,
         mode,
         paperContext,
+        hasImages: apiHistory.some((m) => !!m.images?.length),
       });
       for await (const d of llm.provider.chat({
-        messages: [{ role: 'system', content: system }, ...history.slice(-20)],
+        messages: [{ role: 'system', content: system }, ...apiHistory],
         signal: ctrl.signal,
         temperature: llm.cfg.temperature ?? CHAT_MODE_TEMPERATURE[mode],
       })) {
@@ -140,12 +203,39 @@ export function ChatPanel() {
         setStreaming(out);
       }
     } catch (e) {
-      if (!ctrl.signal.aborted) setError(describeError(e));
+      if (!ctrl.signal.aborted) {
+        setError(formatChatErrorWithVisionHint(describeError(e), attached.length > 0));
+      }
     } finally {
       // update (not put): if the chat was deleted meanwhile it stays deleted
       if (out) await db.chats.update(id, { messages: [...history, { role: 'assistant', content: out }], updatedAt: Date.now() });
       setStreaming(null);
       ctrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    sendRef.current = send;
+  });
+
+  const onPasteImage = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: Blob[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    e.preventDefault();
+    try {
+      const encoded = await Promise.all(files.slice(0, MAX_PENDING_IMAGES).map((f) => encodeImageFile(f)));
+      setPendingImages((prev) => [...prev, ...encoded].slice(-MAX_PENDING_IMAGES));
+    } catch (err) {
+      setError(describeError(err));
     }
   };
 
@@ -202,7 +292,25 @@ export function ChatPanel() {
         )}
         {messages.map((m, i) => (
           <div key={i} className={`msg ${m.role}`}>
-            <div className="bubble">{m.role === 'assistant' ? <Markdown text={m.content} /> : m.content}</div>
+            <div className="bubble">
+              {m.images && m.images.length > 0 && (
+                <div className="msg-images">
+                  {m.images.map((img, j) => (
+                    <button
+                      key={j}
+                      type="button"
+                      className="msg-img-card"
+                      title={img.pageIndex !== undefined ? `点击放大查看（第 ${img.pageIndex + 1} 页截图）` : '点击放大查看'}
+                      onClick={() => setPreviewImg(img)}
+                    >
+                      <img src={imageDataUrl(img)} alt={img.pageIndex !== undefined ? `第 ${img.pageIndex + 1} 页图表` : '图表截图'} className="msg-img-thumb" />
+                      {img.pageIndex !== undefined && <span className="chat-thumb-badge">p.{img.pageIndex + 1}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {m.role === 'assistant' ? <Markdown text={m.content} /> : m.content}
+            </div>
           </div>
         ))}
         {streaming !== null && (
@@ -215,7 +323,7 @@ export function ChatPanel() {
         {error && (
           <div className="error-box">
             {error}
-            {/尚未配置/.test(error) && (
+            {/尚未配置|切换为支持视觉的模型/.test(error) && (
               <div style={{ marginTop: 8 }}>
                 <button className="btn sm primary" onClick={() => openSettings('providers')}>
                   去设置
@@ -262,6 +370,15 @@ export function ChatPanel() {
           >
             {includeFullText ? '✓ 附带全文上下文' : '仅当前引用（省 Token）'}
           </button>
+          <button
+            type="button"
+            className={`filter-pill${cropMode ? ' active' : ''}`}
+            disabled={!pdf || streaming !== null}
+            title="在左侧 PDF 页面上拖拽框选架构图 / 表格 / 曲线截图提问"
+            onClick={toggleCropMode}
+          >
+            <Icon name="crop" size={12} /> {cropMode ? '正在框选…' : '框选图表'}
+          </button>
           {includeFullText && contextMeta && (
             <span className="hint" style={{ fontSize: 11 }}>
               {contextMeta.mode === 'bm25'
@@ -270,7 +387,42 @@ export function ChatPanel() {
             </span>
           )}
         </div>
-        {messages.length > 0 && (
+        {pendingImages.length > 0 && (
+          <>
+            <div className="chat-attachments">
+              {pendingImages.map((img, idx) => (
+                <div key={idx} className="chat-thumb">
+                  <button
+                    type="button"
+                    className="chat-thumb-btn"
+                    title="点击放大查看"
+                    onClick={() => setPreviewImg(img)}
+                  >
+                    <img src={imageDataUrl(img)} alt={`待发送图表 ${idx + 1}`} />
+                    {img.pageIndex !== undefined && <span className="chat-thumb-badge">p.{img.pageIndex + 1}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-thumb-rm"
+                    title="移除截图"
+                    aria-label="移除截图"
+                    onClick={() => setPendingImages((prev) => prev.filter((_, k) => k !== idx))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="quick-actions">
+              {FIGURE_QUICK_PROMPTS.map((q) => (
+                <button key={q.label} className="chip" disabled={streaming !== null} onClick={() => void send(q.prompt)}>
+                  <Icon name="sparkle" size={11} /> {q.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        {messages.length > 0 && pendingImages.length === 0 && (
           <div className="quick-actions">
             {QUICK.slice(0, 4).map((q) => (
               <button key={q.label} className="chip" disabled={streaming !== null} onClick={() => void send(q.prompt, true)}>
@@ -284,12 +436,15 @@ export function ChatPanel() {
             ref={inputRef}
             className="textarea"
             placeholder={
-              chatMode === 'extended'
-                ? '就这篇论文提问，可探讨背景、对比或延展问题…（Enter 发送，Shift+Enter 换行）'
-                : '严格按论文原文查证提问…（Enter 发送，Shift+Enter 换行）'
+              pendingImages.length > 0
+                ? '针对截图提问，或直接点上方「解释架构 / 分析实验表 / 解读曲线趋势」…（支持粘贴截图）'
+                : chatMode === 'extended'
+                  ? '就这篇论文提问，可探讨背景、对比或延展问题…（Enter 发送，Shift+Enter 换行，支持粘贴/框选图表）'
+                  : '严格按论文原文查证提问…（Enter 发送，Shift+Enter 换行，支持粘贴/框选图表）'
             }
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => void onPasteImage(e)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -302,12 +457,28 @@ export function ChatPanel() {
               <Icon name="stop" />
             </button>
           ) : (
-            <button className="icon-btn" title="发送" onClick={() => void send(input)} disabled={!input.trim()}>
+            <button className="icon-btn" title="发送" onClick={() => void send(input)} disabled={!input.trim() && pendingImages.length === 0}>
               <Icon name="send" />
             </button>
           )}
         </div>
       </div>
+      {previewImg && (
+        <div className="img-lightbox" role="dialog" aria-modal="true" onClick={() => setPreviewImg(null)}>
+          <div className="img-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <div className="img-lightbox-head">
+              <span className="hint">
+                {previewImg.pageIndex !== undefined ? `第 ${previewImg.pageIndex + 1} 页 · 图表截图` : '图表截图'}
+                {previewImg.width && previewImg.height ? ` (${previewImg.width}×${previewImg.height})` : ''}
+              </span>
+              <button type="button" className="icon-btn sm-ico" title="关闭 (Esc)" onClick={() => setPreviewImg(null)}>
+                <Icon name="close" size={15} />
+              </button>
+            </div>
+            <img src={imageDataUrl(previewImg)} alt="图表大图预览" />
+          </div>
+        </div>
+      )}
     </>
   );
 }

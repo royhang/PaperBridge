@@ -26,12 +26,27 @@ export function createAnthropicProvider(cfg: ProviderConfig, ctx: ProviderContex
           ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]
           : systemText;
 
+      const wireMessages = messages
+        .filter(({ role }) => role !== 'system')
+        .map((m) => {
+          if (!m.images?.length) return { role: m.role, content: m.content };
+          const blocks: Array<
+            | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+            | { type: 'text'; text: string }
+          > = m.images.map((img) => ({
+            type: 'image',
+            source: { type: 'base64', media_type: img.mimeType, data: img.data },
+          }));
+          if (m.content) blocks.push({ type: 'text', text: m.content });
+          return { role: m.role, content: blocks };
+        });
+
       const res = await ctx.fetch(`${base}/v1/messages`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
           model: cfg.model ?? 'claude-sonnet-5-5',
-          messages: messages.filter(({ role }) => role !== 'system'),
+          messages: wireMessages,
           system: systemPayload,
           temperature: temperature ?? cfg.temperature,
           max_tokens: maxTokens ?? 4096,

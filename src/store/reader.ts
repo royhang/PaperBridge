@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { PDFDocumentProxy } from '../pdf/loader';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
 import type { PageDiag } from '../pdfout/translatePdf';
+import type { ChatImage } from '../providers/types';
 import { db, type InkTarget, type NRect } from '../db/db';
 import type { ReaderSnapshot } from './tabs';
 
@@ -33,6 +34,12 @@ export interface PinnedSelection {
   pageIndex: number;
   layer?: InkTarget;
   rects: NRect[];
+}
+
+export interface CropDraft {
+  pageIndex: number;
+  layer: InkTarget;
+  rect: NRect;
 }
 
 export type ParaStatus = 'pending' | 'running' | 'done' | 'error';
@@ -92,8 +99,11 @@ interface ReaderStore {
   /** Per-block translation/typesetting diagnostics published by each translated page. */
   pageDiags: Record<number, PageDiag>;
   viewMode: ViewMode;
-  /** Text handed from the selection toolbar to the glossary / chat panels. */
-  handoff: { target: 'glossary' | 'chat'; text: string; nonce: number } | null;
+  /** Text or cropped figure handed from the PDF viewer to the glossary / chat panels. */
+  handoff: { target: 'glossary' | 'chat'; text: string; image?: ChatImage; autoSend?: boolean; nonce: number } | null;
+  /** Region-crop mode for sending PDF figures/tables/charts to multimodal chat. */
+  cropMode: boolean;
+  cropDraft: CropDraft | null;
   /** Apple Pencil / stylus freehand annotation tool state. */
   inkTool: InkTool;
   penColor: string;
@@ -115,6 +125,9 @@ interface ReaderStore {
   searchFocusNonce: number;
 
   setInkTool: (t: InkTool) => void;
+  setCropMode: (b: boolean) => void;
+  toggleCropMode: () => void;
+  setCropDraft: (d: CropDraft | null) => void;
   setPenColor: (c: string) => void;
   setHlColor: (c: string) => void;
   setPenWidth: (w: number) => void;
@@ -131,6 +144,7 @@ interface ReaderStore {
   setSearchActiveIndex: (i: number) => void;
   setSearchIndexing: (b: boolean) => void;
   handoffTo: (target: 'glossary' | 'chat', text: string, pin?: PinnedSelection) => void;
+  handoffImageToChat: (image: ChatImage, prompt?: string, autoSend?: boolean) => void;
   consumeHandoff: () => void;
   open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode) => void;
   close: () => void;
@@ -188,6 +202,8 @@ export const useReader = create<ReaderStore>()((set) => ({
   pageDiags: {},
   viewMode: 'original',
   handoff: null,
+  cropMode: false,
+  cropDraft: null,
   inkTool: 'none',
   penColor: '#e11d48',
   hlColor: '#facc15',
@@ -208,7 +224,28 @@ export const useReader = create<ReaderStore>()((set) => ({
   searchIndexing: false,
   searchFocusNonce: 0,
 
-  setInkTool: (inkTool) => set({ inkTool, selection: null }),
+  setInkTool: (inkTool) =>
+    set((s) => ({
+      inkTool,
+      selection: null,
+      ...(inkTool !== 'none' ? { cropMode: false, cropDraft: null } : { cropDraft: s.cropDraft }),
+    })),
+  setCropMode: (cropMode) =>
+    set((s) => ({
+      cropMode,
+      cropDraft: null,
+      ...(cropMode ? { inkTool: 'none' as InkTool, selection: null } : { inkTool: s.inkTool }),
+    })),
+  toggleCropMode: () =>
+    set((s) => {
+      const next = !s.cropMode;
+      return {
+        cropMode: next,
+        cropDraft: null,
+        ...(next ? { inkTool: 'none' as InkTool, selection: null } : {}),
+      };
+    }),
+  setCropDraft: (cropDraft) => set({ cropDraft }),
   setPenColor: (penColor) => set({ penColor }),
   setHlColor: (hlColor) => set({ hlColor }),
   setPenWidth: (penWidth) => set({ penWidth }),
@@ -248,6 +285,14 @@ export const useReader = create<ReaderStore>()((set) => ({
       sideOpen: true,
       pinnedSelection: pin ?? s.pinnedSelection,
     })),
+  handoffImageToChat: (image, prompt = '', autoSend = false) =>
+    set({
+      handoff: { target: 'chat', text: prompt, image, autoSend, nonce: ++jobSeq },
+      sideTab: 'chat',
+      sideOpen: true,
+      cropMode: false,
+      cropDraft: null,
+    }),
   consumeHandoff: () => set({ handoff: null }),
   open: (docId, title, pdf, page, snapshot, initialViewMode) =>
     set((s) => {
@@ -263,6 +308,8 @@ export const useReader = create<ReaderStore>()((set) => ({
         sideOpen: snapshot?.sideOpen ?? s.sideOpen,
         selection: null,
         pinnedSelection: null,
+        cropMode: false,
+        cropDraft: null,
         job: null,
         paraStates: keepTrans ? snapshot.paraStates : {},
         pageStates: keepTrans ? snapshot.pageStates : {},
@@ -286,6 +333,8 @@ export const useReader = create<ReaderStore>()((set) => ({
       title: '',
       selection: null,
       pinnedSelection: null,
+      cropMode: false,
+      cropDraft: null,
       job: null,
       paraStates: {},
       pageStates: {},

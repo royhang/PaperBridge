@@ -55,4 +55,22 @@ describe('chat prompt & mode helpers', () => {
     expect(fromLegacy).toContain(CHAT_MODE_PROMPTS.extended);
     expect(CHAT_MODE_TEMPERATURE.extended).toBeGreaterThan(CHAT_MODE_TEMPERATURE.strict);
   });
+
+  it('appends visual grounding instructions only when hasImages is true', () => {
+    const withImg = buildChatSystemPrompt({
+      template: DEFAULT_PROMPTS.chatSystem,
+      to: '简体中文 (zh-CN)',
+      title: 'Vision Paper',
+      mode: 'extended',
+      hasImages: true,
+    });
+    const withoutImg = buildChatSystemPrompt({
+      template: DEFAULT_PROMPTS.chatSystem,
+      to: '简体中文 (zh-CN)',
+      title: 'Vision Paper',
+      mode: 'extended',
+    });
+    expect(withImg).toContain('Visual figure/table analysis rules');
+    expect(withoutImg).not.toContain('Visual figure/table analysis rules');
+  });
 });

@@ -205,6 +205,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
     <div className="reader">
       <Toolbar active={active} />
       <InkToolbar docId={docId} />
+      <CropBanner />
       <div className="reader-body">
         <OutlineSidebar />
         <PdfSearchBar />
@@ -246,6 +247,8 @@ function Toolbar({ active }: { active: boolean }) {
   const setViewMode = useReader((s) => s.setViewMode);
   const inkTool = useReader((s) => s.inkTool);
   const setInkTool = useReader((s) => s.setInkTool);
+  const cropMode = useReader((s) => s.cropMode);
+  const toggleCropMode = useReader((s) => s.toggleCropMode);
   const focusMode = useReader((s) => s.focusMode);
   const toggleFocusMode = useReader((s) => s.toggleFocusMode);
   const theme = useSettings((s) => s.theme);
@@ -286,6 +289,16 @@ function Toolbar({ active }: { active: boolean }) {
         return;
       }
       if (e.key === 'Escape') {
+        if (st.cropDraft) {
+          e.preventDefault();
+          st.setCropDraft(null);
+          return;
+        }
+        if (st.cropMode) {
+          e.preventDefault();
+          st.setCropMode(false);
+          return;
+        }
         if (st.searchOpen) {
           e.preventDefault();
           st.closeSearch();
@@ -428,6 +441,15 @@ function Toolbar({ active }: { active: boolean }) {
         ))}
       </div>
       <button
+        className={`icon-btn${cropMode ? ' active' : ''}`}
+        title="框选图表提问（截图 PDF 中的架构图、表格、曲线，一键发给多模态 AI 解读）"
+        aria-label="框选图表提问"
+        disabled={!pdf}
+        onClick={toggleCropMode}
+      >
+        <Icon name="crop" size={16} />
+      </button>
+      <button
         className={`icon-btn${inkTool !== 'none' ? ' active' : ''}`}
         title="手写批注（支持 Apple Pencil / 三星 S-Pen / 华为 M-Pencil / 小米笔压感与防误触）"
         onClick={() => setInkTool(inkTool === 'none' ? 'pen' : 'none')}
@@ -487,6 +509,22 @@ function Toolbar({ active }: { active: boolean }) {
       </button>
       <button className={`icon-btn${sideOpen ? ' active' : ''}`} title="右侧工具栏" onClick={toggleSide}>
         <Icon name="sidebar" size={16} />
+      </button>
+    </div>
+  );
+}
+
+function CropBanner() {
+  const cropMode = useReader((s) => s.cropMode);
+  const setCropMode = useReader((s) => s.setCropMode);
+  if (!cropMode) return null;
+  return (
+    <div className="crop-banner" role="status">
+      <Icon name="crop" size={14} />
+      <span>框选图表模式：在 PDF 上拖拽框选 Figure 架构图、实验表格或曲线区域，松开后一键发给多模态 AI（Esc 退出）</span>
+      <div className="spacer" />
+      <button type="button" className="btn ghost sm" onClick={() => setCropMode(false)}>
+        退出框选
       </button>
     </div>
   );

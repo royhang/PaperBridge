@@ -13,12 +13,25 @@ export function createOpenAIProvider(cfg: ProviderConfig, ctx: ProviderContext):
       if (cfg.apiKey) headers.set('Authorization', `Bearer ${cfg.apiKey}`);
       new Headers(cfg.extraHeaders).forEach((value, name) => headers.set(name, value));
 
+      const wireMessages = messages.map((m) => {
+        if (!m.images?.length) return { role: m.role, content: m.content };
+        const parts: Array<
+          | { type: 'text'; text: string }
+          | { type: 'image_url'; image_url: { url: string } }
+        > = [];
+        if (m.content) parts.push({ type: 'text', text: m.content });
+        for (const img of m.images) {
+          parts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } });
+        }
+        return { role: m.role, content: parts };
+      });
+
       const res = await ctx.fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
           model: cfg.model ?? 'gpt-4o-mini',
-          messages,
+          messages: wireMessages,
           temperature: temperature ?? cfg.temperature,
           max_tokens: maxTokens,
           stream: true,
