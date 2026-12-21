@@ -40,7 +40,7 @@ export default async function afterPack(context) {
   const [a, b, c] = (version ?? '0.0.0').split('.').map(Number);
   v.setFileVersion(a, b, c, 0, 1033);
   v.setProductVersion(a, b, c, 0, 1033);
-  v.setStringValues({ lang: 1033, codepage: 1200 }, { ProductName: 'PaperBridge', FileDescription: 'PaperBridge 文献阅读翻译', CompanyName: 'PaperBridge', OriginalFilename: `${productFilename}.exe`, InternalName: 'PaperBridge', FileVersion: version, ProductVersion: version, LegalCopyright: 'MIT + NO CLAUDE License (MITNC-1.0)' });
+  v.setStringValues({ lang: 1033, codepage: 1200 }, { ProductName: 'PaperBridge', FileDescription: 'PaperBridge 文献阅读翻译', CompanyName: 'PaperBridge', OriginalFilename: `${productFilename}.exe`, InternalName: 'PaperBridge', FileVersion: version, ProductVersion: version, LegalCopyright: 'Copyright (c) 2026 PaperBridge contributors (MITNC-1.0)' });
   v.outputToResourceEntries(res.entries);
   res.outputResource(pe);
   writeFileSync(exe, Buffer.from(pe.generate()));

@@ -6,7 +6,7 @@
 
 **让论文从入库、翻译、精读到批注，在同一个工作台完成。**
 
-开源 · 本地优先 · 保版式双语翻译 · 原译双层批注 · 多端增量同步与设置加密
+源代码可用 · 本地优先 · 保版式双语翻译 · 原译双层批注 · 多端增量同步与设置加密
 
 [![Release](https://img.shields.io/github/v/release/royhang/PaperBridge?style=flat-square&color=2563eb&label=Release)](https://github.com/royhang/PaperBridge/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/royhang/PaperBridge/ci.yml?style=flat-square&label=CI)](https://github.com/royhang/PaperBridge/actions/workflows/ci.yml)
@@ -32,7 +32,7 @@
 
 在文献管理器里整理题录，用独立工具转换双语 PDF，导进平板做手写批注，再把段落复制给 AI 提问。最终，原文、译文、术语、笔迹、笔记与阅读进度散落在多个工具与文件夹中。
 
-**PaperBridge 把整条科研阅读链路收进同一个本地优先（Local-First）的开源工作台**：
+**PaperBridge 把整条科研阅读链路收进同一个本地优先（Local-First）的源代码可用工作台**：
 
 ```text
 抓取与导入 → 文献整理 → 保版式翻译 → 诊断与校订 → 双语精读与批注 → AI 问答 → 带批注导出与多端同步

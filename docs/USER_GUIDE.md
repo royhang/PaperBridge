@@ -1,6 +1,6 @@
 # PaperBridge 使用指南
 
-欢迎使用 **PaperBridge** —— 开源、本地优先的一体化科研文献阅读与翻译工作台（当前适用版本：**v2.2.0+**）。
+欢迎使用 **PaperBridge** —— 源代码可用、本地优先的一体化科研文献阅读与翻译工作台（当前适用版本：**v2.2.0+**）。
 
 本文档涵盖从安装部署、模型接入、文献整理、保版式双语精读与批注，到 AI 问答、多端加密同步与快捷键的完整操作说明。
 
@@ -33,7 +33,7 @@ PaperBridge 采用本地优先架构，数据默认保存在当前设备的浏�
 | **Chrome / Edge 扩展** | 在 [Releases](https://github.com/royhang/PaperBridge/releases/latest) 下载 `PaperBridge-Connector-<版本>.zip` | 在知网、arXiv、IEEE、Nature 等论文网页一键抓取题录与 PDF 入库 |
 
 ### macOS 首次打开提示处理
-由于桌面端目前为无 Apple 开发者签名的开源构建包，首次将 `PaperBridge.app` 拖入「应用程序」并打开时，如果系统提示 **「无法验证开发者」** 或 **「已损坏，无法打开」**，在终端执行一次以下命令即可正常使用：
+由于桌面端目前为无 Apple 开发者签名的社区构建包，首次将 `PaperBridge.app` 拖入「应用程序」并打开时，如果系统提示 **「无法验证开发者」** 或 **「已损坏，无法打开」**，在终端执行一次以下命令即可正常使用：
 
 ```bash
 xattr -cr /Applications/PaperBridge.app
@@ -222,7 +222,7 @@ docker compose up -d
 ## 8. 常见问题（FAQ）
 
 1. **macOS 提示“PaperBridge 已损坏，无法打开”怎么办？**
-   这是未购买 Apple 公证签名的开源应用触发了 Gatekeeper 隔离标记，并不是文件损坏。在终端执行一次 `xattr -cr /Applications/PaperBridge.app` 后即可正常打开。
+   这是未购买 Apple 公证签名的应用触发了 Gatekeeper 隔离标记，并不是文件损坏。在终端执行一次 `xattr -cr /Applications/PaperBridge.app` 后即可正常打开。
 2. **为什么配置好 API 后提示网络错误或 CORS 报错？**
    部分学校内网接口、中转站以及 DeepL / 百度 / 有道不允许网页直接跨域请求。请在编辑该 API 时打开 **「使用跨域代理」**（桌面端与 Android 客户端已内置代理；纯网页版请先启动本地代理或登录已配好代理的云同步服务器）。
 3. **iPad / 浏览器更新了新版服务器后界面还是旧的怎么办？**
