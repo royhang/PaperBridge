@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/royhang/PaperBridge?style=flat-square&color=2563eb&label=Release)](https://github.com/royhang/PaperBridge/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/royhang/PaperBridge/ci.yml?style=flat-square&label=CI)](https://github.com/royhang/PaperBridge/actions/workflows/ci.yml)
 [![Docker](https://img.shields.io/badge/Docker-Self--Hosted-0284c7?style=flat-square&logo=docker&logoColor=white)](#docker-自托管)
-[![License](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square)](LICENSE)
 
 **[在线体验](https://royhang.github.io/PaperBridge/) · [下载客户端](https://github.com/royhang/PaperBridge/releases/latest) · [完整使用指南](docs/USER_GUIDE.md)**
 
@@ -311,7 +311,7 @@ PaperBridge 支持**翻译**与**问答**分别指定不同服务（例如用高
 | **本地与自定义接口** | Ollama、vLLM、LM Studio、高校内网与中转站 | 离线本地推理或内网接口 | 本地 Ollama 启用 CORS 可直连；其余按需走代理 |
 
 > [!NOTE]
-> PaperBridge 本身基于 MIT 协议开源，不内置也不转售第三方模型额度；接口可用性、计费规则与数据处理政策由你自行接入的服务提供方决定。桌面端、Android APK 与 Docker 自托管版本均内置跨域代理，详见 [《代理配置说明》](proxy/README.md) 与 [《完整使用指南》](docs/USER_GUIDE.md)。
+> PaperBridge 本身基于 MIT + NO CLAUDE (MITNC-1.0) 协议发布，不内置也不转售第三方模型额度；接口可用性、计费规则与数据处理政策由你自行接入的服务提供方决定。桌面端、Android APK 与 Docker 自托管版本均内置跨域代理，详见 [《代理配置说明》](proxy/README.md) 与 [《完整使用指南》](docs/USER_GUIDE.md)。
 
 ---
 
@@ -668,7 +668,7 @@ pnpm desktop:linux               # Linux x64 AppImage
 <details>
 <summary><b>PaperBridge 免费吗？需要自己的 API Key 吗？</b></summary>
 
-PaperBridge 软件本身基于 MIT 协议完全开源免费、无任何功能订阅墙。调用第三方大模型或机器翻译服务时，需要自行在设置中接入自己的 API Key 或本地 Ollama 服务，相关调用费用遵循你所选服务商的计费标准。
+PaperBridge 软件本身基于 MIT + NO CLAUDE (MITNC-1.0) 协议免费提供源代码、无任何功能订阅墙。调用第三方大模型或机器翻译服务时，需要自行在设置中接入自己的 API Key 或本地 Ollama 服务，相关调用费用遵循你所选服务商的计费标准。
 
 </details>
 
@@ -714,9 +714,9 @@ PaperBridge 软件本身基于 MIT 协议完全开源免费、无任何功能订
 - [PDF.js](https://mozilla.github.io/pdf.js/) & [pdf-lib](https://pdf-lib.js.org/)：PDF 渲染与底层 PDF 文档读写基础。
 - [HarfBuzz](https://github.com/harfbuzz/harfbuzz) & [Noto Serif SC](https://fonts.google.com/noto/specimen/Noto+Serif+SC)（SIL OFL 1.1）：字形处理与中文字体子集嵌入支持。
 
-### 开源协议
+### 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布——类 MIT 的源代码可用协议，明确排除 Anthropic, PBC 及其关联方与 Claude 相关系统的使用权限。
 
 ---
 
