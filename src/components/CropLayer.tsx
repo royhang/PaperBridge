@@ -100,18 +100,20 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
   };
 
   // Position the action bar right below the selection unless it would fall near the bottom edge.
-  const showAbove = displayRect ? displayRect.y + displayRect.h > 0.78 && displayRect.y > 0.16 : false;
-  const centerX = displayRect ? displayRect.x + displayRect.w / 2 : 0.5;
+  const committedRect = pageDraft && !dragRect ? pageDraft : null;
+  const showAbove = committedRect ? committedRect.y + committedRect.h > 0.78 && committedRect.y > 0.16 : false;
+  const centerX = committedRect ? committedRect.x + committedRect.w / 2 : 0.5;
   const alignClass = centerX < 0.28 ? ' align-left' : centerX > 0.72 ? ' align-right' : '';
-  const actionStyle: React.CSSProperties =
-    alignClass === ' align-left'
-      ? { left: '8px', top: showAbove ? `${pageDraft!.y * 100}%` : `${(pageDraft!.y + pageDraft!.h) * 100}%` }
+  const actionStyle: React.CSSProperties | undefined = committedRect
+    ? alignClass === ' align-left'
+      ? { left: '8px', top: showAbove ? `${committedRect.y * 100}%` : `${(committedRect.y + committedRect.h) * 100}%` }
       : alignClass === ' align-right'
-        ? { right: '8px', top: showAbove ? `${pageDraft!.y * 100}%` : `${(pageDraft!.y + pageDraft!.h) * 100}%` }
+        ? { right: '8px', top: showAbove ? `${committedRect.y * 100}%` : `${(committedRect.y + committedRect.h) * 100}%` }
         : {
             left: `${centerX * 100}%`,
-            top: showAbove ? `${pageDraft!.y * 100}%` : `${(pageDraft!.y + pageDraft!.h) * 100}%`,
-          };
+            top: showAbove ? `${committedRect.y * 100}%` : `${(committedRect.y + committedRect.h) * 100}%`,
+          }
+    : undefined;
 
   return (
     <div
@@ -119,7 +121,7 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
       className="crop-layer"
       onPointerDown={(e) => {
         if (e.button !== 0 && e.pointerType === 'mouse') return;
-        if ((e.target as HTMLElement).closest('.crop-actions')) return;
+        if ((e.target as HTMLElement | null)?.closest?.('.crop-actions')) return;
         const el = layerRef.current;
         if (!el) return;
         e.preventDefault();
@@ -169,7 +171,7 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
           />
         )}
       </div>
-      {pageDraft && !dragRect && (
+      {committedRect && actionStyle && (
         <div
           className={`crop-actions${showAbove ? ' above' : ''}${alignClass}`}
           style={actionStyle}
@@ -182,7 +184,7 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
                 type="button"
                 className="btn sm primary"
                 disabled={capturing}
-                onClick={() => void sendCrop(pageDraft, q.prompt, true)}
+                onClick={() => void sendCrop(committedRect, q.prompt, true)}
               >
                 {capturing ? <span className="spinner" /> : <Icon name="sparkle" size={12} />}
                 {q.label}
@@ -193,7 +195,7 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
               className="btn sm"
               disabled={capturing}
               title="将截图放入问答输入框，自行输入问题"
-              onClick={() => void sendCrop(pageDraft, '', false)}
+              onClick={() => void sendCrop(committedRect, '', false)}
             >
               <Icon name="send" size={12} /> 发到问答
             </button>

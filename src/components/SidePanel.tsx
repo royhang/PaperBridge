@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useReader, type SideTab } from '../store/reader';
+import { ErrorBoundary } from './ErrorBoundary';
 import { ChatPanel } from './panels/ChatPanel';
 import { GlossaryPanel } from './panels/GlossaryPanel';
 import { NotesPanel } from './panels/NotesPanel';
@@ -85,14 +86,30 @@ export function SidePanel() {
       </nav>
       {/* Keep chat & translate mounted so streaming continues when switching tabs */}
       <div className="panel-col" style={{ display: tab === 'translate' ? undefined : 'none' }}>
-        <TranslatePanel />
+        <ErrorBoundary fallbackTitle="翻译面板渲染异常">
+          <TranslatePanel />
+        </ErrorBoundary>
       </div>
       <div className="panel-col" style={{ display: tab === 'chat' ? undefined : 'none' }}>
-        <ChatPanel />
+        <ErrorBoundary fallbackTitle="问答面板渲染异常">
+          <ChatPanel />
+        </ErrorBoundary>
       </div>
-      {tab === 'parallel' && <ParallelPanel />}
-      {tab === 'notes' && <NotesPanel />}
-      {tab === 'glossary' && <GlossaryPanel />}
+      {tab === 'parallel' && (
+        <ErrorBoundary fallbackTitle="对照面板渲染异常">
+          <ParallelPanel />
+        </ErrorBoundary>
+      )}
+      {tab === 'notes' && (
+        <ErrorBoundary fallbackTitle="笔记面板渲染异常">
+          <NotesPanel />
+        </ErrorBoundary>
+      )}
+      {tab === 'glossary' && (
+        <ErrorBoundary fallbackTitle="术语面板渲染异常">
+          <GlossaryPanel />
+        </ErrorBoundary>
+      )}
     </aside>
   );
 }

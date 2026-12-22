@@ -14,6 +14,7 @@ import { noteLayer, resolveSelectionTarget } from '../lib/selection';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
 import { InkLayer } from './InkLayer';
 import { CropLayer } from './CropLayer';
+import { ErrorBoundary } from './ErrorBoundary';
 
 interface Size {
   w: number;
@@ -599,7 +600,9 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
       )}
       <div ref={textRef} />
       <InkLayer docId={docId} pageIndex={index} layer="original" width={w} height={h} scale={scale} strokes={inks} />
-      <CropLayer pdf={pdf} pageIndex={index} layer="original" canvasHolderRef={canvasHolder} />
+      <ErrorBoundary fallbackTitle="框选层异常" onReset={() => useReader.getState().setCropMode(false)}>
+        <CropLayer pdf={pdf} pageIndex={index} layer="original" canvasHolderRef={canvasHolder} />
+      </ErrorBoundary>
       {visible && <ParagraphLayer pdf={pdf} docId={docId} index={index} scale={scale} />}
     </div>
   );
@@ -879,7 +882,9 @@ const TransPageView = memo(function TransPageView({
       <PinnedSelectionLayer index={index} layer="translated" />
       <div ref={textRef} />
       <InkLayer docId={docId} pageIndex={index} layer="translated" disabled={!bytes && !showOriginal} width={w} height={h} scale={scale} strokes={inks} />
-      <CropLayer pageIndex={index} layer="translated" disabled={!bytes && !showOriginal} canvasHolderRef={canvasHolder} />
+      <ErrorBoundary fallbackTitle="框选层异常" onReset={() => useReader.getState().setCropMode(false)}>
+        <CropLayer pageIndex={index} layer="translated" disabled={!bytes && !showOriginal} canvasHolderRef={canvasHolder} />
+      </ErrorBoundary>
       {(bytes || showOriginal) && !rendered && <div className="page-loading">{index + 1}</div>}
       {!bytes && !showOriginal && (
         <div className="trans-status">

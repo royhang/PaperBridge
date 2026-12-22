@@ -208,11 +208,9 @@ export async function capturePdfRegion(opts: {
       canvas.width = outW;
       canvas.height = outH;
       try {
-        const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error('无法创建 2D 画布上下文');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, outW, outH);
-        await page.render({ canvas, viewport: cropVp }).promise;
+        // Do not call getContext('2d') before page.render(): PDF.js v6 acquires a no-alpha context internally
+        // and fills `background` before drawing.
+        await page.render({ canvas, viewport: cropVp, background: '#ffffff' }).promise;
         return canvasToChatImage(canvas, { pageIndex, layer });
       } finally {
         canvas.width = canvas.height = 0;

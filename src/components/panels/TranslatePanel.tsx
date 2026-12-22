@@ -20,16 +20,26 @@ async function explain(text: string, signal: AbortSignal, onDelta: (s: string) =
   const s = useSettings.getState();
   const title = useReader.getState().title;
   let out = '';
-  for await (const d of provider.chat({
-    signal,
-    temperature: cfg.temperature ?? 0.3,
-    messages: [
-      { role: 'system', content: fillTemplate(s.prompts.explainSystem, { to: langLabel(s.targetLang) }) },
-      { role: 'user', content: `Paper: ${title}\n\nSelected passage:\n"""\n${text}\n"""` },
-    ],
-  })) {
-    out += d;
-    onDelta(out);
+  let raf = 0;
+  try {
+    for await (const d of provider.chat({
+      signal,
+      temperature: cfg.temperature ?? 0.3,
+      messages: [
+        { role: 'system', content: fillTemplate(s.prompts.explainSystem, { to: langLabel(s.targetLang) }) },
+        { role: 'user', content: `Paper: ${title}\n\nSelected passage:\n"""\n${text}\n"""` },
+      ],
+    })) {
+      out += d;
+      if (!raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          onDelta(out);
+        });
+      }
+    }
+  } finally {
+    if (raf) cancelAnimationFrame(raf);
   }
   return out;
 }
