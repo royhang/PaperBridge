@@ -14,9 +14,334 @@
     <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)" />
     <meta name="description" content="PaperBridge 文献阅读翻译工具：保版式全文对照、手写批注、AI 问答，支持网页、Windows 桌面端、iPadOS 与安卓平板/手机多端同步。" />
     <title>PaperBridge 文献阅读翻译</title>
+    <style>
+      #pb-boot-splash {
+        min-height: 100dvh;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 24px;
+        box-sizing: border-box;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        background: #eaedf2;
+        color: #1f2937;
+      }
+      @media (prefers-color-scheme: dark) {
+        #pb-boot-splash {
+          background: #14161a;
+          color: #e5e7eb;
+        }
+        .pb-boot-card {
+          background: #1e2229 !important;
+          border-color: #2f3542 !important;
+          color: #e5e7eb !important;
+        }
+        .pb-boot-detail {
+          background: #14161a !important;
+          color: #cbd5e1 !important;
+        }
+        .pb-boot-btn-secondary {
+          background: #2b313c !important;
+          color: #e5e7eb !important;
+          border-color: #3f4756 !important;
+        }
+      }
+      .pb-boot-spinner {
+        width: 28px;
+        height: 28px;
+        border: 3px solid rgba(59, 130, 246, 0.25);
+        border-top-color: #3b82f6;
+        border-radius: 50%;
+        animation: pb-spin 0.8s linear infinite;
+      }
+      @keyframes pb-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .pb-boot-card {
+        max-width: 440px;
+        width: 100%;
+        padding: 20px;
+        border-radius: 12px;
+        background: #ffffff;
+        border: 1px solid #d1d5db;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+        box-sizing: border-box;
+      }
+      .pb-boot-title {
+        margin: 0 0 8px;
+        font-size: 16px;
+        font-weight: 600;
+      }
+      .pb-boot-desc {
+        margin: 0 0 12px;
+        font-size: 13px;
+        line-height: 1.5;
+        opacity: 0.85;
+      }
+      .pb-boot-detail {
+        margin: 0 0 16px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: #f3f4f6;
+        color: #374151;
+        font-size: 12px;
+        line-height: 1.5;
+        word-break: break-word;
+        white-space: pre-wrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .pb-boot-actions {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .pb-boot-btn {
+        border: 1px solid #2563eb;
+        background: #2563eb;
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .pb-boot-btn-secondary {
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        color: #1f2937;
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="pb-boot-splash" role="status" aria-live="polite">
+        <div class="pb-boot-spinner" aria-hidden="true"></div>
+        <div style="font-size:14px;opacity:0.8;">PaperBridge 正在启动…</div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var RECOVER_KEY = 'pb_boot_recover';
+        var errors = [];
+        var recovering = false;
+        var fallbackShown = false;
+        var timer = null;
+        window.__pbMounted = false;
+
+        function readFlag() {
+          try {
+            return window.sessionStorage.getItem(RECOVER_KEY) === '1';
+          } catch (_) {
+            return true;
+          }
+        }
+
+        function setFlag() {
+          try {
+            window.sessionStorage.setItem(RECOVER_KEY, '1');
+            return true;
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function clearFlag() {
+          try {
+            window.sessionStorage.removeItem(RECOVER_KEY);
+          } catch (_) {
+            /* ignore */
+          }
+        }
+
+        function buildReloadUrl() {
+          try {
+            var u = new URL(window.location.href);
+            u.searchParams.set('_pb_r', String(Date.now()));
+            return u.toString();
+          } catch (_) {
+            return window.location.href;
+          }
+        }
+
+        window.__pbRecoverAndReload = function (manual) {
+          if (recovering) return;
+          recovering = true;
+          if (manual) clearFlag();
+          var tasks = [];
+          try {
+            if ('caches' in window && window.caches && window.caches.keys) {
+              tasks.push(
+                window.caches
+                  .keys()
+                  .then(function (keys) {
+                    return Promise.all(
+                      keys
+                        .filter(function (k) {
+                          return k.indexOf('paperbridge-assets-') === 0;
+                        })
+                        .map(function (k) {
+                          return window.caches.delete(k);
+                        }),
+                    );
+                  })
+                  .catch(function () {}),
+              );
+            }
+          } catch (_) {
+            /* ignore */
+          }
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker
+                  .getRegistrations()
+                  .then(function (regs) {
+                    return Promise.all(
+                      regs.map(function (r) {
+                        return r.unregister().catch(function () {});
+                      }),
+                    );
+                  })
+                  .catch(function () {}),
+              );
+            }
+          } catch (_) {
+            /* ignore */
+          }
+          var done = false;
+          function go() {
+            if (done) return;
+            done = true;
+            window.location.replace(buildReloadUrl());
+          }
+          Promise.all(tasks).then(go, go);
+          window.setTimeout(go, 1500);
+        };
+
+        function showFallback(reason) {
+          if (window.__pbMounted || fallbackShown) return;
+          fallbackShown = true;
+          var root = document.getElementById('root');
+          if (!root) return;
+          while (root.firstChild) root.removeChild(root.firstChild);
+
+          var wrap = document.createElement('div');
+          wrap.id = 'pb-boot-splash';
+
+          var card = document.createElement('div');
+          card.className = 'pb-boot-card';
+
+          var title = document.createElement('h1');
+          title.className = 'pb-boot-title';
+          title.textContent = 'PaperBridge 启动失败';
+
+          var desc = document.createElement('p');
+          desc.className = 'pb-boot-desc';
+          desc.textContent = '应用在启动时遇到异常，或旧版离线缓存未能及时更新。你可以尝试清理缓存并重新加载。';
+
+          var detail = document.createElement('div');
+          detail.className = 'pb-boot-detail';
+          detail.textContent = reason || '启动超时（7 秒内未能完成初始化）。';
+
+          var actions = document.createElement('div');
+          actions.className = 'pb-boot-actions';
+
+          var clearBtn = document.createElement('button');
+          clearBtn.type = 'button';
+          clearBtn.className = 'pb-boot-btn';
+          clearBtn.textContent = '清理缓存并重新加载';
+          clearBtn.addEventListener('click', function () {
+            clearBtn.disabled = true;
+            clearBtn.textContent = '正在清理并重载…';
+            window.__pbRecoverAndReload(true);
+          });
+
+          var reloadBtn = document.createElement('button');
+          reloadBtn.type = 'button';
+          reloadBtn.className = 'pb-boot-btn pb-boot-btn-secondary';
+          reloadBtn.textContent = '重新加载';
+          reloadBtn.addEventListener('click', function () {
+            window.location.reload();
+          });
+
+          actions.appendChild(clearBtn);
+          actions.appendChild(reloadBtn);
+          card.appendChild(title);
+          card.appendChild(desc);
+          card.appendChild(detail);
+          card.appendChild(actions);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+
+        function handleFailure(msg) {
+          if (window.__pbMounted) return;
+          if (msg) errors.push(String(msg));
+          var summary = errors.length ? errors.join('\n') : '启动超时（7 秒内未能完成初始化）。';
+          if (!readFlag() && setFlag()) {
+            window.__pbRecoverAndReload(false);
+            return;
+          }
+          showFallback(summary);
+        }
+
+        function onError(ev) {
+          if (window.__pbMounted) return;
+          if (ev && ev.message) {
+            handleFailure(ev.message + (ev.filename ? ' (' + ev.filename + ')' : ''));
+            return;
+          }
+          var target = ev && ev.target;
+          if (target && target.tagName) {
+            var tag = String(target.tagName).toUpperCase();
+            if (tag === 'SCRIPT') {
+              handleFailure('无法加载脚本资源: ' + (target.src || 'unknown'));
+            } else if (tag === 'LINK' && (target.rel === 'stylesheet' || target.rel === 'modulepreload')) {
+              handleFailure('无法加载样式/预加载资源: ' + (target.href || 'unknown'));
+            }
+          }
+        }
+
+        function onRejection(ev) {
+          if (window.__pbMounted) return;
+          var r = ev && ev.reason;
+          var text = r && r.message ? r.message : String(r || 'Unhandled promise rejection');
+          handleFailure('启动异常: ' + text);
+        }
+
+        window.addEventListener('error', onError, true);
+        window.addEventListener('unhandledrejection', onRejection);
+
+        timer = window.setTimeout(function () {
+          if (!window.__pbMounted) handleFailure('');
+        }, 7000);
+
+        window.__pbMarkMounted = function () {
+          window.__pbMounted = true;
+          if (timer !== null) {
+            window.clearTimeout(timer);
+            timer = null;
+          }
+          window.removeEventListener('error', onError, true);
+          window.removeEventListener('unhandledrejection', onRejection);
+          clearFlag();
+          try {
+            var u = new URL(window.location.href);
+            if (u.searchParams.has('_pb_r')) {
+              u.searchParams.delete('_pb_r');
+              var next = u.pathname + (u.search ? u.search : '') + u.hash;
+              window.history.replaceState(null, '', next);
+            }
+          } catch (_) {
+            /* ignore */
+          }
+        };
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

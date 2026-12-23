@@ -91,18 +91,9 @@ export const usePwaInstall = create<PwaStore>((set) => ({
       if ('caches' in window) {
         const keys = await caches.keys();
         await Promise.all(
-          keys.map(async (k) => {
-            const c = await caches.open(k);
-            const reqs = await c.keys();
-            await Promise.all(
-              reqs
-                .filter((r) => {
-                  const p = new URL(r.url).pathname;
-                  return p === '/' || p.endsWith('/') || p.endsWith('/index.html');
-                })
-                .map((r) => c.delete(r)),
-            );
-          }),
+          keys
+            .filter((k) => k.startsWith('paperbridge-assets-'))
+            .map((k) => caches.delete(k)),
         );
       }
     } catch {
@@ -111,6 +102,14 @@ export const usePwaInstall = create<PwaStore>((set) => ({
     window.location.reload();
   },
 }));
+
+function onWindowLoad(fn: () => void) {
+  if (typeof document !== 'undefined' && document.readyState === 'complete') {
+    fn();
+    return;
+  }
+  window.addEventListener('load', fn, { once: true });
+}
 
 function maybeAutoCheckWebUpdate() {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
@@ -134,15 +133,15 @@ export function initPwa() {
   });
 
   if ('serviceWorker' in navigator && window.isSecureContext) {
-    window.addEventListener('load', () => {
-      void navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+    onWindowLoad(() => {
+      void navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {
         /* ignore registration errors on unsupported origins */
       });
     });
   }
 
   if (!import.meta.env.DEV) {
-    window.addEventListener('load', () => {
+    onWindowLoad(() => {
       window.setTimeout(() => maybeAutoCheckWebUpdate(), 3000);
     });
     document.addEventListener('visibilitychange', () => {
