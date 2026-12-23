@@ -1,7 +1,7 @@
 {
   "name": "paperbridge",
   "private": true,
-  "version": "2.3.4",
+  "version": "2.3.5",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {

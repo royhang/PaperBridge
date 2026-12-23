@@ -88,11 +88,7 @@ self.addEventListener('fetch', (event) => {
   const scopePath = scopeUrl.pathname;
   const indexUrl = new URL('./index.html', self.registration.scope).href;
   const indexPath = new URL(indexUrl).pathname;
-  const isAppShellPath =
-    url.pathname === scopePath ||
-    url.pathname === indexPath ||
-    url.pathname === '/' ||
-    url.pathname.endsWith('/index.html');
+  const isAppShellPath = url.pathname === scopePath || url.pathname === indexPath;
 
   if (req.mode === 'navigate' || isAppShellPath) {
     event.respondWith(

@@ -146,6 +146,17 @@ describe('public/sw.js (iPadOS standalone safety)', () => {
     } as unknown as Request;
     await harness.dispatchFetch(pdfAtRoot);
     expect(harness.defaultCache.put).not.toHaveBeenCalled();
+
+    const otherAppHarness = createSwHarness({
+      fetchImpl: async () => new Response('<html>other</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    });
+    const otherAppNav = {
+      method: 'GET',
+      mode: 'navigate',
+      url: 'https://example.com/other-app/index.html',
+    } as unknown as Request;
+    await otherAppHarness.dispatchFetch(otherAppNav);
+    expect(otherAppHarness.defaultCache.put).not.toHaveBeenCalled();
   });
 
   it('falls back to current-version cached index.html on navigation failure and survives CacheStorage errors', async () => {
@@ -285,6 +296,8 @@ describe('index.html boot recovery invariants', () => {
       serviceWorker: {
         getRegistrations: vi.fn().mockResolvedValue([
           { scope: 'https://example.com/paperbridge/', active: { scriptURL: 'https://example.com/paperbridge/sw.js' }, unregister: unregisterOwn },
+          { scope: 'https://example.com/paperbridge/', active: { scriptURL: 'https://example.com/paperbridge/other.js' }, unregister: unregisterOther },
+          { scope: 'https://example.com/other-app/', active: { scriptURL: 'https://example.com/paperbridge/sw.js' }, unregister: unregisterOther },
           { scope: 'https://example.com/other-app/', active: { scriptURL: 'https://example.com/other-app/sw.js' }, unregister: unregisterOther },
         ]),
       },
@@ -344,7 +357,7 @@ describe('index.html boot recovery invariants', () => {
     expect(ctx.windowMock.__pbEarlyErrors).toEqual(['early boot error (index.js)']);
   });
 
-  it('cancels pending auto-reload if React mounts before recovery completes (prevents reload loop)', async () => {
+  it('cancels pending auto-reload and destructive cleanup if React mounts before recovery executes', async () => {
     const ctx = runBootScripts();
     ctx.runBody();
     ctx.windowMock.__pbBootErrorHandler('transient error');
@@ -353,6 +366,20 @@ describe('index.html boot recovery invariants', () => {
     await Promise.resolve();
     vi.runAllTimers();
     expect(ctx.replace).not.toHaveBeenCalled();
+    expect(ctx.deletedCaches).toEqual([]);
+    expect(ctx.unregisterOwn).not.toHaveBeenCalled();
+    expect(ctx.unregisterOther).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('renders fatal error card via __pbShowFatalError even after mount', () => {
+    const ctx = runBootScripts();
+    ctx.runBody();
+    ctx.windowMock.__pbMarkMounted();
+    ctx.windowMock.__pbShowFatalError('boom stack');
+    expect(ctx.rootEl.children.length).toBe(1);
+    const card = ctx.rootEl.children[0].children[0];
+    expect(card.children[2].textContent).toBe('boom stack');
     vi.useRealTimers();
   });
 

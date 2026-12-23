@@ -218,12 +218,10 @@
         function isPaperBridgeRegistration(reg) {
           try {
             var appScope = new URL('./', window.location.href).href;
-            if (reg.scope === appScope) return true;
             var worker = reg.active || reg.waiting || reg.installing;
-            if (worker && worker.scriptURL) {
-              var expectedSw = new URL('./sw.js', appScope).href;
-              return worker.scriptURL.split('?')[0] === expectedSw;
-            }
+            if (!worker || !worker.scriptURL) return false;
+            var expectedSw = new URL('./sw.js', appScope).href;
+            return reg.scope === appScope && worker.scriptURL.split('?')[0] === expectedSw;
           } catch (_) {
             /* ignore */
           }
@@ -241,6 +239,7 @@
                 window.caches
                   .keys()
                   .then(function (keys) {
+                    if (!manual && window.__pbMounted) return;
                     return Promise.all(
                       keys
                         .filter(function (k) {
@@ -263,6 +262,7 @@
                 navigator.serviceWorker
                   .getRegistrations()
                   .then(function (regs) {
+                    if (!manual && window.__pbMounted) return;
                     return Promise.all(
                       regs
                         .filter(isPaperBridgeRegistration)
@@ -295,8 +295,8 @@
           reloadTimer = window.setTimeout(go, 1500);
         };
 
-        function showFallback(reason, isTimeout) {
-          if (window.__pbMounted || fallbackShown) return;
+        function showFallback(reason, isTimeout, force) {
+          if (!force && (window.__pbMounted || fallbackShown)) return;
           fallbackShown = true;
           var root = document.getElementById('root');
           if (!root) return;
@@ -367,6 +367,10 @@
           }
           showFallback(summary, false);
         }
+
+        window.__pbShowFatalError = function (msg) {
+          showFallback(String(msg || '未知渲染异常'), false, true);
+        };
 
         window.__pbBootErrorHandler = handleFailure;
 
