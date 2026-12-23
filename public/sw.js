@@ -45,8 +45,8 @@ self.addEventListener('fetch', (event) => {
   // Never intercept sync API or CORS proxy traffic
   if (url.pathname.startsWith('/api/') || url.pathname === '/proxy' || url.pathname === '/health') return;
 
-  // Bypass cache explicitly for PWA live version checks without passing init alongside a navigate Request
-  if (url.searchParams.has('pb_check')) {
+  // Bypass cache explicitly for PWA live version checks & manual recovery reloads without passing init alongside a navigate Request
+  if (url.searchParams.has('pb_check') || url.searchParams.has('_pb_r')) {
     event.respondWith(fetch(req.url, { cache: 'no-store', credentials: 'same-origin' }));
     return;
   }

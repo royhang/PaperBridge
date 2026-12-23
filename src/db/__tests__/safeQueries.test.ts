@@ -12,9 +12,12 @@ beforeEach(async () => {
 });
 
 describe('cursor-free WebKit-safe IndexedDB helpers', () => {
-  it('returns empty arrays on empty stores without calling orderBy or uniqueKeys', async () => {
+  it('short-circuits empty stores via count() === 0 without calling toArray() or orderBy()', async () => {
     const notesOrderSpy = vi.spyOn(db.notes, 'orderBy');
     const colsOrderSpy = vi.spyOn(db.collections, 'orderBy');
+    const docsToArraySpy = vi.spyOn(db.docs, 'toArray');
+    const colsToArraySpy = vi.spyOn(db.collections, 'toArray');
+    const notesToArraySpy = vi.spyOn(db.notes, 'toArray');
 
     expect(await listNoteDocIds()).toEqual([]);
     expect(await listCollectionsSorted()).toEqual([]);
@@ -22,8 +25,15 @@ describe('cursor-free WebKit-safe IndexedDB helpers', () => {
 
     expect(notesOrderSpy).not.toHaveBeenCalled();
     expect(colsOrderSpy).not.toHaveBeenCalled();
+    expect(docsToArraySpy).not.toHaveBeenCalled();
+    expect(colsToArraySpy).not.toHaveBeenCalled();
+    expect(notesToArraySpy).not.toHaveBeenCalled();
+
     notesOrderSpy.mockRestore();
     colsOrderSpy.mockRestore();
+    docsToArraySpy.mockRestore();
+    colsToArraySpy.mockRestore();
+    notesToArraySpy.mockRestore();
   });
 
   it('deduplicates note docIds and sorts collections ascending by order', async () => {
@@ -53,10 +63,36 @@ describe('cursor-free WebKit-safe IndexedDB helpers', () => {
       if (attempts === 1) throw new DOMException('Unable to open cursor', 'UnknownError');
       // Actually read from Dexie after close+reopen to ensure autoOpen was NOT disabled.
       return await db.docs.toArray();
-    });
+    }, 'testOp');
     expect(recovered).toEqual([]);
     expect(attempts).toBe(2);
     expect(db.isOpen()).toBe(true);
+
+    // Concurrent transient failures share one single-flight reopen without racing close()/open().
+    const closeSpy = vi.spyOn(db, 'close');
+    const seen: Record<string, number> = { a: 0, b: 0 };
+    const [ra, rb] = await Promise.all([
+      withIdbRetry(async () => {
+        seen.a += 1;
+        if (seen.a === 1) throw new DOMException('Unable to open cursor', 'UnknownError');
+        return db.collections.toArray();
+      }, 'opA'),
+      withIdbRetry(async () => {
+        seen.b += 1;
+        if (seen.b === 1) throw new DOMException('Unable to open cursor', 'UnknownError');
+        return db.notes.toArray();
+      }, 'opB'),
+    ]);
+    expect(ra).toEqual([]);
+    expect(rb).toEqual([]);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    closeSpy.mockRestore();
+
+    await expect(
+      withIdbRetry(async () => {
+        throw new DOMException('Unable to open cursor', 'UnknownError');
+      }, 'taggedOp'),
+    ).rejects.toThrow('[taggedOp] Unable to open cursor');
 
     let fatalAttempts = 0;
     await expect(

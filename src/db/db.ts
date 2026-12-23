@@ -214,15 +214,11 @@ export function isWebKitIdbTransientError(err: unknown): boolean {
   );
 }
 
-/**
- * Retry an IndexedDB read once after closing a potentially stale WebKit standalone connection.
- * Also keeps boot paths clean if iPadOS dropped the IDB backing process across suspend/resume.
- */
-export async function withIdbRetry<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (!isWebKitIdbTransientError(err)) throw err;
+let reopenPromise: Promise<void> | null = null;
+
+function reopenDbOnce(): Promise<void> {
+  if (reopenPromise) return reopenPromise;
+  reopenPromise = (async () => {
     try {
       if (db.isOpen()) db.close({ disableAutoOpen: false });
     } catch {
@@ -230,23 +226,71 @@ export async function withIdbRetry<T>(fn: () => Promise<T>): Promise<T> {
     }
     await new Promise((r) => setTimeout(r, 120));
     await db.open();
+  })().finally(() => {
+    reopenPromise = null;
+  });
+  return reopenPromise;
+}
+
+function tagIdbError(err: unknown, opName: string): Error {
+  const baseName = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name ?? 'Error') : 'Error';
+  const baseMsg = err instanceof Error ? err.message : String(err);
+  const tagged = new Error(`[${opName}] ${baseMsg}`);
+  tagged.name = baseName;
+  if (err instanceof Error && err.stack) tagged.stack = err.stack;
+  return tagged;
+}
+
+/**
+ * Retry an IndexedDB read once after closing a potentially stale WebKit standalone connection.
+ * Uses a single-flight reopen promise so concurrent `useLiveQuery` calls never race `close()`/`open()`.
+ */
+export async function withIdbRetry<T>(fn: () => Promise<T>, opName = 'idb'): Promise<T> {
+  try {
     return await fn();
+  } catch (err) {
+    if (!isWebKitIdbTransientError(err)) throw err;
+    await reopenDbOnce();
+    try {
+      return await fn();
+    } catch (retryErr) {
+      throw tagIdbError(retryErr, opName);
+    }
   }
 }
 
-/** Cursor-free `docs` read using `getAll()` via Dexie `.toArray()` (avoids WebKit `openCursor` bugs). */
+/** Delete and rebuild the local IndexedDB database when WebKit's backing SQLite store is corrupted. */
+export async function resetLocalDatabase(): Promise<void> {
+  try {
+    if (db.isOpen()) db.close({ disableAutoOpen: false });
+  } catch {
+    /* ignore */
+  }
+  await db.delete();
+}
+
+/** Cursor-free `docs` read with empty-store `count() === 0` short-circuit (avoids WebKit empty-store cursor/getAll bugs). */
 export function listDocsSafe(): Promise<DocRecord[]> {
-  return withIdbRetry(() => db.docs.toArray());
+  return withIdbRetry(async () => {
+    if ((await db.docs.count()) === 0) return [];
+    return db.docs.toArray();
+  }, 'listDocsSafe');
 }
 
-/** Cursor-free sorted `collections` read (avoids `orderBy('order')` index cursor on empty WebKit stores). */
+/** Cursor-free sorted `collections` read with empty-store short-circuit. */
 export function listCollectionsSorted(): Promise<Collection[]> {
-  return withIdbRetry(async () => (await db.collections.toArray()).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)));
+  return withIdbRetry(async () => {
+    if ((await db.collections.count()) === 0) return [];
+    return (await db.collections.toArray()).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  }, 'listCollectionsSorted');
 }
 
-/** Cursor-free unique note `docId`s (avoids `IDBIndex.openKeyCursor(null, 'nextunique')` crash on WebKit 17.5). */
+/** Cursor-free unique note `docId`s with empty-store short-circuit (avoids `openKeyCursor` crash on WebKit 17.5). */
 export function listNoteDocIds(): Promise<string[]> {
-  return withIdbRetry(async () => [...new Set((await db.notes.toArray()).map((n) => n.docId))]);
+  return withIdbRetry(async () => {
+    if ((await db.notes.count()) === 0) return [];
+    return [...new Set((await db.notes.toArray()).map((n) => n.docId))];
+  }, 'listNoteDocIds');
 }
 
 export const uid = () =>

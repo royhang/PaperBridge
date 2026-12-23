@@ -1,4 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { resetLocalDatabase } from '../db/db';
+
+declare const __APP_VERSION__: string | undefined;
 
 interface ErrorBoundaryProps {
   fallbackTitle?: string;
@@ -10,10 +13,11 @@ interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   error: Error | null;
   componentStack: string;
+  resetting: boolean;
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null, componentStack: '' };
+  state: ErrorBoundaryState = { error: null, componentStack: '', resetting: false };
 
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return { error };
@@ -30,7 +34,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleReset = () => {
-    this.setState({ error: null, componentStack: '' });
+    this.setState({ error: null, componentStack: '', resetting: false });
     this.props.onReset?.();
   };
 
@@ -43,9 +47,25 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
   };
 
+  private handleResetDb = async () => {
+    if (this.state.resetting) return;
+    if (!window.confirm('仅清除本机异常的离线数据库并重新加载，云端已同步数据不受影响（若本机有未同步本地批注请先取消）。确定继续？')) {
+      return;
+    }
+    this.setState({ resetting: true });
+    try {
+      await resetLocalDatabase();
+    } catch {
+      /* proceed to reload even if delete throws */
+    }
+    this.handleRecover();
+  };
+
   render() {
     if (!this.state.error) return this.props.children;
-    const title = this.props.fallbackTitle ?? '模块渲染异常';
+    const baseTitle = this.props.fallbackTitle ?? '模块渲染异常';
+    const appVer = typeof __APP_VERSION__ === 'string' ? `v${__APP_VERSION__}` : '';
+    const title = this.props.fullScreen && appVer ? `${baseTitle} (${appVer})` : baseTitle;
     const err = this.state.error;
     const detailText = `${err.name || 'Error'}: ${err.message || '未知错误'}`;
     if (this.props.fullScreen) {
@@ -67,6 +87,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               <button type="button" className="btn sm" onClick={this.handleRecover}>
                 清理缓存并重载
               </button>
+              <button type="button" className="btn sm danger" disabled={this.state.resetting} onClick={() => void this.handleResetDb()}>
+                {this.state.resetting ? '正在重置…' : '重置本地数据库'}
+              </button>
             </div>
           </div>
         </div>
@@ -74,7 +97,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
     return (
       <div className="eb-card" role="alert">
-        <div className="eb-title">{title}</div>
+        <div className="eb-title">{baseTitle}</div>
         <div className="eb-msg">{err.message || '未知错误'}</div>
         <button type="button" className="btn sm" onClick={this.handleReset}>
           点击重试
