@@ -67,10 +67,11 @@ self.addEventListener('fetch', (event) => {
         if (res && res.ok && !res.redirected) {
           try {
             const copy = res.clone();
-            void caches
+            const writePromise = caches
               .open(CACHE_NAME)
               .then((c) => c.put(req, copy))
               .catch(() => {});
+            event.waitUntil(writePromise);
           } catch {
             /* ignore clone/cache errors */
           }
@@ -82,38 +83,53 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Navigation / index.html: network-first with offline fallback.
-  // Never pass a RequestInit object with a navigate-mode Request (throws TypeError in WebKit/iPadOS standalone).
-  if (req.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('/index.html')) {
+  // Avoid passing a RequestInit object with a navigate-mode Request (potential WebKit/iPadOS standalone incompatibility).
+  const scopeUrl = new URL('./', self.registration.scope);
+  const scopePath = scopeUrl.pathname;
+  const indexUrl = new URL('./index.html', self.registration.scope).href;
+  const indexPath = new URL(indexUrl).pathname;
+  const isAppShellPath =
+    url.pathname === scopePath ||
+    url.pathname === indexPath ||
+    url.pathname === '/' ||
+    url.pathname.endsWith('/index.html');
+
+  if (req.mode === 'navigate' || isAppShellPath) {
     event.respondWith(
       (async () => {
-        const fallbackUrl = new URL('./index.html', self.registration.scope).href;
         try {
           const res = await fetch(req);
-          if (res && res.ok && !res.redirected) {
+          const contentType = (res && res.headers ? res.headers.get('content-type') || '' : '').toLowerCase();
+          const isHtml = contentType.includes('text/html');
+          if (res && res.ok && !res.redirected && isAppShellPath && isHtml) {
             try {
               const copy1 = res.clone();
               const canonicalPathUrl = `${url.origin}${url.pathname}`;
-              const copy2 = canonicalPathUrl !== fallbackUrl ? res.clone() : null;
-              void caches
+              const copy2 = canonicalPathUrl !== indexUrl ? res.clone() : null;
+              const writePromise = caches
                 .open(CACHE_NAME)
                 .then(async (cache) => {
-                  await cache.put(new Request(fallbackUrl), copy1);
+                  await cache.put(new Request(indexUrl), copy1);
                   if (copy2) await cache.put(new Request(canonicalPathUrl), copy2);
                 })
                 .catch(() => {});
+              event.waitUntil(writePromise);
             } catch {
               /* ignore clone/cache errors */
             }
           }
           return res;
         } catch {
-          try {
-            const byUrl = await caches.match(req.url, { ignoreSearch: true });
-            if (byUrl) return byUrl;
-            const byFallback = await caches.match(fallbackUrl);
-            if (byFallback) return byFallback;
-          } catch {
-            /* ignore CacheStorage failure */
+          if (isAppShellPath) {
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              const byUrl = await cache.match(req.url, { ignoreSearch: true });
+              if (byUrl) return byUrl;
+              const byFallback = await cache.match(indexUrl);
+              if (byFallback) return byFallback;
+            } catch {
+              /* ignore CacheStorage failure */
+            }
           }
           return Response.error();
         }

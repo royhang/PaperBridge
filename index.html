@@ -14,6 +14,54 @@
     <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)" />
     <meta name="description" content="PaperBridge 文献阅读翻译工具：保版式全文对照、手写批注、AI 问答，支持网页、Windows 桌面端、iPadOS 与安卓平板/手机多端同步。" />
     <title>PaperBridge 文献阅读翻译</title>
+    <script>
+      (function () {
+        window.__pbMounted = false;
+        window.__pbEarlyErrors = [];
+        window.__pbBootErrorHandler = null;
+
+        function pushBootError(msg) {
+          if (window.__pbMounted || !msg) return;
+          window.__pbEarlyErrors.push(String(msg));
+          if (typeof window.__pbBootErrorHandler === 'function') {
+            window.__pbBootErrorHandler(String(msg));
+          }
+        }
+
+        function onEarlyError(ev) {
+          if (window.__pbMounted) return;
+          if (ev && ev.message) {
+            pushBootError(ev.message + (ev.filename ? ' (' + ev.filename + ')' : ''));
+            return;
+          }
+          var target = ev && ev.target;
+          if (target && target.tagName) {
+            var tag = String(target.tagName).toUpperCase();
+            if (tag === 'SCRIPT') {
+              pushBootError('无法加载脚本资源: ' + (target.src || 'unknown'));
+            } else if (tag === 'LINK' && (target.rel === 'stylesheet' || target.rel === 'modulepreload')) {
+              pushBootError('无法加载样式/预加载资源: ' + (target.href || 'unknown'));
+            }
+          }
+        }
+
+        function onEarlyRejection(ev) {
+          if (window.__pbMounted) return;
+          var r = ev && ev.reason;
+          var text = r && r.message ? r.message : String(r || 'Unhandled promise rejection');
+          pushBootError('启动异常: ' + text);
+        }
+
+        window.__pbDetachBootListeners = function () {
+          window.removeEventListener('error', onEarlyError, true);
+          window.removeEventListener('unhandledrejection', onEarlyRejection);
+          window.__pbBootErrorHandler = null;
+        };
+
+        window.addEventListener('error', onEarlyError, true);
+        window.addEventListener('unhandledrejection', onEarlyRejection);
+      })();
+    </script>
     <style>
       #pb-boot-splash {
         min-height: 100dvh;
@@ -130,7 +178,7 @@
         var recovering = false;
         var fallbackShown = false;
         var timer = null;
-        window.__pbMounted = false;
+        var reloadTimer = null;
 
         function readFlag() {
           try {
@@ -167,6 +215,21 @@
           }
         }
 
+        function isPaperBridgeRegistration(reg) {
+          try {
+            var appScope = new URL('./', window.location.href).href;
+            if (reg.scope === appScope) return true;
+            var worker = reg.active || reg.waiting || reg.installing;
+            if (worker && worker.scriptURL) {
+              var expectedSw = new URL('./sw.js', appScope).href;
+              return worker.scriptURL.split('?')[0] === expectedSw;
+            }
+          } catch (_) {
+            /* ignore */
+          }
+          return false;
+        }
+
         window.__pbRecoverAndReload = function (manual) {
           if (recovering) return;
           recovering = true;
@@ -201,9 +264,11 @@
                   .getRegistrations()
                   .then(function (regs) {
                     return Promise.all(
-                      regs.map(function (r) {
-                        return r.unregister().catch(function () {});
-                      }),
+                      regs
+                        .filter(isPaperBridgeRegistration)
+                        .map(function (r) {
+                          return r.unregister().catch(function () {});
+                        }),
                     );
                   })
                   .catch(function () {}),
@@ -216,13 +281,21 @@
           function go() {
             if (done) return;
             done = true;
+            if (reloadTimer !== null) {
+              window.clearTimeout(reloadTimer);
+              reloadTimer = null;
+            }
+            if (!manual && window.__pbMounted) {
+              recovering = false;
+              return;
+            }
             window.location.replace(buildReloadUrl());
           }
           Promise.all(tasks).then(go, go);
-          window.setTimeout(go, 1500);
+          reloadTimer = window.setTimeout(go, 1500);
         };
 
-        function showFallback(reason) {
+        function showFallback(reason, isTimeout) {
           if (window.__pbMounted || fallbackShown) return;
           fallbackShown = true;
           var root = document.getElementById('root');
@@ -237,11 +310,13 @@
 
           var title = document.createElement('h1');
           title.className = 'pb-boot-title';
-          title.textContent = 'PaperBridge 启动失败';
+          title.textContent = isTimeout ? 'PaperBridge 启动较慢' : 'PaperBridge 启动失败';
 
           var desc = document.createElement('p');
           desc.className = 'pb-boot-desc';
-          desc.textContent = '应用在启动时遇到异常，或旧版离线缓存未能及时更新。你可以尝试清理缓存并重新加载。';
+          desc.textContent = isTimeout
+            ? '应用在 7 秒内尚未完成初始化，可能是当前网络较慢或离线缓存未及时更新。你可以继续等待，或尝试清理缓存并重新加载。'
+            : '应用在启动时遇到异常，或旧版离线缓存未能及时更新。你可以尝试清理缓存并重新加载。';
 
           var detail = document.createElement('div');
           detail.className = 'pb-boot-detail';
@@ -281,40 +356,28 @@
         function handleFailure(msg) {
           if (window.__pbMounted) return;
           if (msg) errors.push(String(msg));
-          var summary = errors.length ? errors.join('\n') : '启动超时（7 秒内未能完成初始化）。';
+          if (!errors.length) {
+            showFallback('启动超时（7 秒内未能完成初始化）。', true);
+            return;
+          }
+          var summary = errors.join('\n');
           if (!readFlag() && setFlag()) {
             window.__pbRecoverAndReload(false);
             return;
           }
-          showFallback(summary);
+          showFallback(summary, false);
         }
 
-        function onError(ev) {
-          if (window.__pbMounted) return;
-          if (ev && ev.message) {
-            handleFailure(ev.message + (ev.filename ? ' (' + ev.filename + ')' : ''));
-            return;
+        window.__pbBootErrorHandler = handleFailure;
+
+        if (Array.isArray(window.__pbEarlyErrors) && window.__pbEarlyErrors.length) {
+          var buffered = window.__pbEarlyErrors.slice();
+          window.__pbEarlyErrors.length = 0;
+          for (var i = 0; i < buffered.length; i += 1) {
+            errors.push(buffered[i]);
           }
-          var target = ev && ev.target;
-          if (target && target.tagName) {
-            var tag = String(target.tagName).toUpperCase();
-            if (tag === 'SCRIPT') {
-              handleFailure('无法加载脚本资源: ' + (target.src || 'unknown'));
-            } else if (tag === 'LINK' && (target.rel === 'stylesheet' || target.rel === 'modulepreload')) {
-              handleFailure('无法加载样式/预加载资源: ' + (target.href || 'unknown'));
-            }
-          }
+          handleFailure('');
         }
-
-        function onRejection(ev) {
-          if (window.__pbMounted) return;
-          var r = ev && ev.reason;
-          var text = r && r.message ? r.message : String(r || 'Unhandled promise rejection');
-          handleFailure('启动异常: ' + text);
-        }
-
-        window.addEventListener('error', onError, true);
-        window.addEventListener('unhandledrejection', onRejection);
 
         timer = window.setTimeout(function () {
           if (!window.__pbMounted) handleFailure('');
@@ -326,8 +389,13 @@
             window.clearTimeout(timer);
             timer = null;
           }
-          window.removeEventListener('error', onError, true);
-          window.removeEventListener('unhandledrejection', onRejection);
+          if (reloadTimer !== null) {
+            window.clearTimeout(reloadTimer);
+            reloadTimer = null;
+          }
+          if (typeof window.__pbDetachBootListeners === 'function') {
+            window.__pbDetachBootListeners();
+          }
           clearFlag();
           try {
             var u = new URL(window.location.href);
