@@ -224,11 +224,12 @@ export async function withIdbRetry<T>(fn: () => Promise<T>): Promise<T> {
   } catch (err) {
     if (!isWebKitIdbTransientError(err)) throw err;
     try {
-      if (db.isOpen()) db.close();
+      if (db.isOpen()) db.close({ disableAutoOpen: false });
     } catch {
       /* ignore close errors */
     }
     await new Promise((r) => setTimeout(r, 120));
+    await db.open();
     return await fn();
   }
 }

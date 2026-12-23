@@ -51,10 +51,12 @@ describe('cursor-free WebKit-safe IndexedDB helpers', () => {
     const recovered = await withIdbRetry(async () => {
       attempts += 1;
       if (attempts === 1) throw new DOMException('Unable to open cursor', 'UnknownError');
-      return 'ok';
+      // Actually read from Dexie after close+reopen to ensure autoOpen was NOT disabled.
+      return await db.docs.toArray();
     });
-    expect(recovered).toBe('ok');
+    expect(recovered).toEqual([]);
     expect(attempts).toBe(2);
+    expect(db.isOpen()).toBe(true);
 
     let fatalAttempts = 0;
     await expect(
