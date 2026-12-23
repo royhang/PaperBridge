@@ -199,6 +199,55 @@ export class PaperDB extends Dexie {
 
 export const db = new PaperDB();
 
+const WEBKIT_IDB_TRANSIENT_RE =
+  /Unable to open cursor|Connection to Indexed Database server lost|Database has been closed|internal error was encountered in the Indexed Database/i;
+
+/** Identify transient WebKit/iPadOS IndexedDB errors (e.g. cursor/connection loss in standalone PWAs). */
+export function isWebKitIdbTransientError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name ?? '') : '';
+  const message = 'message' in err ? String((err as { message?: unknown }).message ?? '') : '';
+  return (
+    name === 'UnknownError' ||
+    name === 'DatabaseClosedError' ||
+    WEBKIT_IDB_TRANSIENT_RE.test(message)
+  );
+}
+
+/**
+ * Retry an IndexedDB read once after closing a potentially stale WebKit standalone connection.
+ * Also keeps boot paths clean if iPadOS dropped the IDB backing process across suspend/resume.
+ */
+export async function withIdbRetry<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isWebKitIdbTransientError(err)) throw err;
+    try {
+      if (db.isOpen()) db.close();
+    } catch {
+      /* ignore close errors */
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    return await fn();
+  }
+}
+
+/** Cursor-free `docs` read using `getAll()` via Dexie `.toArray()` (avoids WebKit `openCursor` bugs). */
+export function listDocsSafe(): Promise<DocRecord[]> {
+  return withIdbRetry(() => db.docs.toArray());
+}
+
+/** Cursor-free sorted `collections` read (avoids `orderBy('order')` index cursor on empty WebKit stores). */
+export function listCollectionsSorted(): Promise<Collection[]> {
+  return withIdbRetry(async () => (await db.collections.toArray()).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)));
+}
+
+/** Cursor-free unique note `docId`s (avoids `IDBIndex.openKeyCursor(null, 'nextunique')` crash on WebKit 17.5). */
+export function listNoteDocIds(): Promise<string[]> {
+  return withIdbRetry(async () => [...new Set((await db.notes.toArray()).map((n) => n.docId))]);
+}
+
 export const uid = () =>
   (crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 

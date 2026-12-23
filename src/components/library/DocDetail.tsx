@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useRef, useState } from 'react';
-import { db, deleteDocument, type DocRecord, type ReadStatus } from '../../db/db';
+import { db, deleteDocument, listCollectionsSorted, type DocRecord, type ReadStatus } from '../../db/db';
 import { formatCitation } from '../../library/citation';
 import { authorsToText, formatFullDateTime, STATUS_LABEL, textToAuthors } from '../../library/format';
 import {
@@ -67,7 +67,7 @@ export function DocDetail({ doc, onClose }: { doc: DocRecord; onClose: () => voi
 
   const isOpenInTab = useTabs((s) => s.tabs.some((t) => t.docId === doc.id));
   const tagColors = useSettings((s) => s.tagColors ?? {});
-  const collections = useLiveQuery(() => db.collections.orderBy('order').toArray(), []);
+  const collections = useLiveQuery(() => listCollectionsSorted(), []);
   const allTags = useLiveQuery(async () => [...new Set((await db.docs.toArray()).filter((d) => !d.deletedAt).flatMap((d) => d.tags))].sort(), []);
   const docNotes = useLiveQuery(() => db.notes.where('docId').equals(doc.id).sortBy('pageIndex'), [doc.id]);
 

@@ -190,7 +190,10 @@ export function ChatPanel() {
   const cropMode = useReader((s) => s.cropMode);
   const toggleCropMode = useReader((s) => s.toggleCropMode);
   const chats = useLiveQuery(
-    () => (docId ? db.chats.where('docId').equals(docId).reverse().sortBy('updatedAt') : []),
+    async () =>
+      docId
+        ? (await db.chats.where('docId').equals(docId).toArray()).sort((a, b) => b.updatedAt - a.updatedAt)
+        : [],
     [docId],
   );
   const [chatId, setChatId] = useState<string | null>(null);

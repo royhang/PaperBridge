@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { db, deleteDocument, type Collection, type DocRecord, type ReadStatus } from '../../db/db';
+import { deleteDocument, listCollectionsSorted, listDocsSafe, listNoteDocIds, type Collection, type DocRecord, type ReadStatus } from '../../db/db';
 import { formatCitation } from '../../library/citation';
 import { toBibTeXLibrary } from '../../library/bibtex';
 import { scanDataTransfer, type FolderScanResult } from '../../library/folder';
@@ -79,9 +79,9 @@ const sorters: Record<SortKey, (a: DocRecord, b: DocRecord) => number> = {
 };
 
 export function LibraryPage() {
-  const docs = useLiveQuery(() => db.docs.toArray(), []);
-  const collections = useLiveQuery(() => db.collections.orderBy('order').toArray(), []);
-  const noteDocIds = useLiveQuery(() => db.notes.orderBy('docId').uniqueKeys() as Promise<string[]>, []);
+  const docs = useLiveQuery(() => listDocsSafe(), []);
+  const collections = useLiveQuery(() => listCollectionsSorted(), []);
+  const noteDocIds = useLiveQuery(() => listNoteDocIds(), []);
   const lib = useLibrary();
   const openTabs = useTabs((s) => s.tabs);
   const [importOpen, setImportOpen] = useState(false);

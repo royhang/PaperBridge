@@ -21,6 +21,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ErrorBoundary]', error, info.componentStack);
+    if (this.props.fullScreen) {
+      (window as { __pbMarkMounted?: () => void }).__pbMarkMounted?.();
+    }
     if (info.componentStack) {
       this.setState({ componentStack: info.componentStack });
     }

@@ -1,4 +1,4 @@
-import { db, deleteDocument, sha256Hex, uid, type Collection, type DocRecord, type ReadStatus } from '../db/db';
+import { db, deleteDocument, listCollectionsSorted, sha256Hex, uid, type Collection, type DocRecord, type ReadStatus } from '../db/db';
 import { useReader } from '../store/reader';
 import { useTabs } from '../store/tabs';
 import type { PDFDocumentProxy, PDFLoadingTask } from '../pdf/loader';
@@ -787,7 +787,8 @@ export function flattenCollectionTree(collections: Collection[]): { col: Collect
 }
 
 export async function createCollection(name: string, parentId: string | null = null) {
-  const last = await db.collections.orderBy('order').last();
+  const cols = await listCollectionsSorted();
+  const last = cols[cols.length - 1];
   const now = Date.now();
   const c: Collection = { id: uid(), name: name.trim() || '新分类', parentId, order: (last?.order ?? 0) + 1, createdAt: now, updatedAt: now };
   await db.collections.add(c);

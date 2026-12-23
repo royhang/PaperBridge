@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { LibraryPage } from './components/library/LibraryPage';
 import { TabBar } from './components/TabBar';
-import { db } from './db/db';
+import { listCollectionsSorted } from './db/db';
 import { desktop } from './lib/desktop';
 import type { SettingsSection } from './lib/nav';
 import { resolveIsDark, resolvePdfTheme } from './lib/theme';
@@ -166,7 +166,7 @@ export default function App() {
     });
     d?.onConnectorRequest?.(async (action, payload) => {
       if (action === 'collections') {
-        const collections = await db.collections.orderBy('order').toArray();
+        const collections = await listCollectionsSorted();
         return { collections };
       }
       if (action === 'save') {
