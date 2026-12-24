@@ -588,6 +588,9 @@ a {
   position: relative;
   min-width: 0;
 }
+.viewer.resizing-fit {
+  overflow-x: hidden;
+}
 .pages {
   display: flex;
   flex-direction: column;

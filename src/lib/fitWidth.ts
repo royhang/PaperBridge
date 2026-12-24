@@ -23,3 +23,25 @@ export function computeFitWidthScale(opts: {
   }
   return clampReaderScale(raw);
 }
+
+/**
+ * Compute a GPU-composited CSS transform that visually previews `targetScale` while
+ * continuously resizing the viewer without re-rendering pdf.js canvases on every pixel.
+ */
+export function computeFitPreviewTransform(opts: {
+  currentScale: number;
+  targetScale: number;
+  viewerWidth: number;
+  pagesWidth: number;
+  scrollLeft: number;
+  originY: number;
+}): { transform: string; transformOrigin: string } | null {
+  const { currentScale, targetScale, viewerWidth, pagesWidth, scrollLeft, originY } = opts;
+  if (!(currentScale > 0) || !(targetScale > 0)) return null;
+  const ratio = targetScale / currentScale;
+  const dx = scrollLeft + (viewerWidth - pagesWidth) / 2;
+  return {
+    transform: `translateX(${dx.toFixed(1)}px) scale(${ratio.toFixed(4)})`,
+    transformOrigin: `50% ${originY.toFixed(1)}px`,
+  };
+}

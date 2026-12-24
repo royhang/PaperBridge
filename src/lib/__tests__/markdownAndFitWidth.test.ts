@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { computeFitWidthScale } from '../fitWidth';
+import { computeFitPreviewTransform, computeFitWidthScale } from '../fitWidth';
 import { normaliseMath } from '../markdownPlugins';
 import { useReader } from '../../store/reader';
 
@@ -39,7 +39,7 @@ describe('normaliseMath', () => {
 
 describe('computeFitWidthScale & useReader fitWidth mode', () => {
   afterEach(() => {
-    useReader.setState({ scale: 1.3, fitWidth: false });
+    useReader.setState({ scale: 1.3, fitWidth: false, sideResizing: false });
   });
 
   it('computes single and dual column scales with clamping and hidden-tab guard', () => {
@@ -65,5 +65,59 @@ describe('computeFitWidthScale & useReader fitWidth mode', () => {
     st.setScale(1.6);
     expect(useReader.getState().scale).toBe(1.6);
     expect(useReader.getState().fitWidth).toBe(false);
+  });
+
+  it('computes centered GPU preview transforms for expanding and shrinking viewer widths', () => {
+    expect(
+      computeFitPreviewTransform({
+        currentScale: 0,
+        targetScale: 1.2,
+        viewerWidth: 800,
+        pagesWidth: 800,
+        scrollLeft: 0,
+        originY: 200,
+      }),
+    ).toBeNull();
+
+    // Expanding: pagesWidth equals viewerWidth, dx = 0
+    expect(
+      computeFitPreviewTransform({
+        currentScale: 1.0,
+        targetScale: 1.25,
+        viewerWidth: 1000,
+        pagesWidth: 1000,
+        scrollLeft: 0,
+        originY: 240,
+      }),
+    ).toEqual({
+      transform: 'translateX(0.0px) scale(1.2500)',
+      transformOrigin: '50% 240.0px',
+    });
+
+    // Shrinking: pagesWidth > viewerWidth, dx shifts left to keep centered
+    expect(
+      computeFitPreviewTransform({
+        currentScale: 1.5,
+        targetScale: 1.0,
+        viewerWidth: 700,
+        pagesWidth: 1000,
+        scrollLeft: 20,
+        originY: 180.5,
+      }),
+    ).toEqual({
+      transform: 'translateX(-130.0px) scale(0.6667)',
+      transformOrigin: '50% 180.5px',
+    });
+  });
+
+  it('tracks sideResizing and resets it on close()', () => {
+    const st = useReader.getState();
+    st.setSideResizing(true);
+    expect(useReader.getState().sideResizing).toBe(true);
+    st.setSideResizing(false);
+    expect(useReader.getState().sideResizing).toBe(false);
+    st.setSideResizing(true);
+    st.close();
+    expect(useReader.getState().sideResizing).toBe(false);
   });
 });

@@ -73,6 +73,7 @@ interface ReaderStore {
   pdf: PDFDocumentProxy | null;
   scale: number;
   fitWidth: boolean;
+  sideResizing: boolean;
   currentPage: number;
   sideTab: SideTab;
   sideOpen: boolean;
@@ -152,6 +153,7 @@ interface ReaderStore {
   close: () => void;
   setScale: (s: number) => void;
   setFitWidth: (b: boolean) => void;
+  setSideResizing: (b: boolean) => void;
   applyFitScale: (s: number) => void;
   setCurrentPage: (p: number) => void;
   setSideTab: (t: SideTab) => void;
@@ -179,6 +181,7 @@ export const useReader = create<ReaderStore>()((set) => ({
   pdf: null,
   scale: 1.3,
   fitWidth: false,
+  sideResizing: false,
   currentPage: 0,
   sideTab: 'translate',
   sideOpen: typeof window === 'undefined' ? true : window.innerWidth >= 900,
@@ -347,6 +350,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       pageDiags: {},
       fullTextRunning: false,
       fullTextPaused: false,
+      sideResizing: false,
       outlineOpen: false,
       searchOpen: false,
       searchQuery: '',
@@ -356,6 +360,7 @@ export const useReader = create<ReaderStore>()((set) => ({
     }),
   setScale: (scale) => set({ scale: clampReaderScale(scale), fitWidth: false }),
   setFitWidth: (fitWidth) => set({ fitWidth }),
+  setSideResizing: (sideResizing) => set({ sideResizing }),
   applyFitScale: (scale) => set({ scale: clampReaderScale(scale) }),
   setCurrentPage: (currentPage) => set({ currentPage }),
   setSideTab: (sideTab) => set({ sideTab, sideOpen: true }),

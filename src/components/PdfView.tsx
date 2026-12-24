@@ -8,7 +8,7 @@ import type { Paragraph } from '../pdf/types';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { cleanSelectedText } from '../lib/text';
-import { computeFitWidthScale } from '../lib/fitWidth';
+import { computeFitPreviewTransform, computeFitWidthScale } from '../lib/fitWidth';
 import { inkStrokeLayer } from '../lib/ink';
 import { computeCanvasDpr, viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
@@ -33,6 +33,9 @@ export function PdfView() {
   const scale = useReader((s) => s.scale);
   const setScale = useReader((s) => s.setScale);
   const fitWidth = useReader((s) => s.fitWidth);
+  const sideResizing = useReader((s) => s.sideResizing);
+  const outlineOpen = useReader((s) => s.outlineOpen);
+  const sideOpen = useReader((s) => s.sideOpen);
   const applyFitScale = useReader((s) => s.applyFitScale);
   const setCurrentPage = useReader((s) => s.setCurrentPage);
   const setSelection = useReader((s) => s.setSelection);
@@ -226,41 +229,131 @@ export function PdfView() {
     c.scrollTo({ top: el.offsetTop + Math.max(y, -PAGE_GAP), behavior: 'smooth' });
   }, [scrollTarget, sizesReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ---- reactive fit-to-width sync (toolbar toggle, viewMode, outline/side panel toggle & drag resize)
+  // ---- reactive fit-to-width sync (GPU live preview during drag + single crisp commit on release)
+  const previewOriginYRef = useRef<number | null>(null);
+  const prevSideResizingRef = useRef(false);
+
+  const clearPreviewTransform = useCallback(() => {
+    previewOriginYRef.current = null;
+    const pagesEl = pagesElRef.current;
+    if (!pagesEl) return;
+    pagesEl.style.transform = '';
+    pagesEl.style.transformOrigin = '';
+    pagesEl.style.willChange = '';
+  }, []);
+
+  const getFitScaleForWidth = useCallback(
+    (viewerWidth: number) => {
+      if (!sizes.length) return null;
+      const curPage = useReader.getState().currentPage;
+      const pageWidth = sizes[Math.min(curPage, sizes.length - 1)]?.w ?? sizes[0]?.w ?? 0;
+      return computeFitWidthScale({
+        viewerWidth,
+        pageWidth,
+        cols: viewMode === 'dual' ? 2 : 1,
+      });
+    },
+    [sizes, viewMode],
+  );
+
+  const applyPreviewTransform = useCallback(
+    (viewerWidth: number) => {
+      const c = containerRef.current;
+      const pagesEl = pagesElRef.current;
+      if (!c || !pagesEl || viewerWidth <= 100) return;
+      const targetScale = getFitScaleForWidth(viewerWidth);
+      if (targetScale === null) return;
+      if (previewOriginYRef.current === null) {
+        previewOriginYRef.current = c.scrollTop + c.clientHeight * 0.25;
+      }
+      const css = computeFitPreviewTransform({
+        currentScale: useReader.getState().scale,
+        targetScale,
+        viewerWidth,
+        pagesWidth: pagesEl.offsetWidth,
+        scrollLeft: c.scrollLeft,
+        originY: previewOriginYRef.current,
+      });
+      if (!css) return;
+      pagesEl.style.willChange = 'transform';
+      pagesEl.style.transformOrigin = css.transformOrigin;
+      pagesEl.style.transform = css.transform;
+    },
+    [getFitScaleForWidth],
+  );
+
   const syncFitWidth = useCallback(() => {
     const c = containerRef.current;
     if (!c || c.clientWidth <= 100 || !sizes.length) return;
-    const curPage = useReader.getState().currentPage;
-    const pageWidth = sizes[Math.min(curPage, sizes.length - 1)]?.w ?? sizes[0]?.w ?? 0;
-    const next = computeFitWidthScale({
-      viewerWidth: c.clientWidth,
-      pageWidth,
-      cols: viewMode === 'dual' ? 2 : 1,
-    });
+    const next = getFitScaleForWidth(c.clientWidth);
     if (next !== null && Math.abs(next - useReader.getState().scale) >= 0.01) {
+      previewOriginYRef.current = null;
       applyFitScale(next);
+    } else {
+      clearPreviewTransform();
     }
-  }, [sizes, viewMode, applyFitScale]);
+  }, [sizes.length, getFitScaleForWidth, applyFitScale, clearPreviewTransform]);
 
   useEffect(() => {
-    if (fitWidth && sizes.length > 0) syncFitWidth();
-  }, [fitWidth, docId, viewMode, sizes, sizesReady, syncFitWidth]);
+    if (fitWidth && sizes.length > 0 && !useReader.getState().sideResizing) {
+      syncFitWidth();
+    }
+    if (!fitWidth) {
+      clearPreviewTransform();
+    }
+  }, [fitWidth, docId, viewMode, sizes, sizesReady, syncFitWidth, clearPreviewTransform]);
+
+  // Snap crisply on the next frame when outline or right side panel is toggled.
+  useEffect(() => {
+    if (!fitWidth || !sizes.length || sideResizing) return;
+    const raf = requestAnimationFrame(() => {
+      if (useReader.getState().fitWidth && !useReader.getState().sideResizing) syncFitWidth();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [outlineOpen, sideOpen, fitWidth, sizes.length, sideResizing, syncFitWidth]);
+
+  // Commit once when SidePanel drag finishes (true -> false).
+  useEffect(() => {
+    const wasResizing = prevSideResizingRef.current;
+    prevSideResizingRef.current = sideResizing;
+    if (wasResizing && !sideResizing) {
+      previewOriginYRef.current = null;
+      if (useReader.getState().fitWidth) syncFitWidth();
+      else clearPreviewTransform();
+    }
+  }, [sideResizing, syncFitWidth, clearPreviewTransform]);
 
   useEffect(() => {
     const c = containerRef.current;
     if (!c) return;
     let lastWidth = c.clientWidth;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    let raf = 0;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const schedule = () => {
       if (!useReader.getState().fitWidth) return;
       const w = c.clientWidth;
       if (w <= 100 || Math.abs(w - lastWidth) <= 1) return;
       lastWidth = w;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = null;
-        if (useReader.getState().fitWidth) syncFitWidth();
-      }, 75);
+      if (!raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (!useReader.getState().fitWidth) return;
+          applyPreviewTransform(c.clientWidth);
+        });
+      }
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      // During SidePanel drag, commit strictly on pointerup (sideResizing -> false) to keep drag 60fps.
+      if (!useReader.getState().sideResizing) {
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          if (useReader.getState().fitWidth && !useReader.getState().sideResizing) {
+            syncFitWidth();
+          }
+        }, 160);
+      }
     };
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -270,11 +363,12 @@ export function PdfView() {
       window.addEventListener('resize', schedule);
     }
     return () => {
-      if (timer) clearTimeout(timer);
+      if (raf) cancelAnimationFrame(raf);
+      if (settleTimer) clearTimeout(settleTimer);
       if (ro) ro.disconnect();
       else window.removeEventListener('resize', schedule);
     };
-  }, [syncFitWidth]);
+  }, [applyPreviewTransform, syncFitWidth]);
 
   // ---- fit the width when the view mode changes (and on first open on iPad / narrow screens)
   const fitted = useRef('');
@@ -447,7 +541,7 @@ export function PdfView() {
 
   return (
     <div
-      className="viewer"
+      className={`viewer${fitWidth && sideResizing ? ' resizing-fit' : ''}`}
       ref={containerRef}
       onScroll={() => {
         onScroll();

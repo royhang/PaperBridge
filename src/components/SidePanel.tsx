@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useReader, type SideTab } from '../store/reader';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ChatPanel } from './panels/ChatPanel';
@@ -33,21 +33,64 @@ export function SidePanel() {
   const setTab = useReader((s) => s.setSideTab);
   const [width, setWidth] = useState(loadWidth);
   const [dragging, setDragging] = useState(false);
+  const asideRef = useRef<HTMLElement>(null);
+  const widthRef = useRef(width);
   const startRef = useRef<{ x: number; w: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (dragging && asideRef.current) {
+      asideRef.current.style.width = `${widthRef.current}px`;
+    }
+  }, [dragging]);
+
+  useEffect(() => {
+    if (!dragging) widthRef.current = width;
+  }, [dragging, width]);
 
   useEffect(() => {
     if (!dragging) return;
+    let raf = 0;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const applyDomWidth = () => {
+      raf = 0;
+      if (asideRef.current) asideRef.current.style.width = `${widthRef.current}px`;
+    };
+
     const move = (e: PointerEvent) => {
       const s = startRef.current;
       if (!s) return;
-      setWidth(Math.max(300, Math.min(window.innerWidth * 0.7, s.w + (s.x - e.clientX))));
+      widthRef.current = Math.round(Math.max(300, Math.min(window.innerWidth * 0.7, s.w + (s.x - e.clientX))));
+      if (!raf) raf = requestAnimationFrame(applyDomWidth);
     };
-    const up = () => setDragging(false);
+
+    const finish = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (asideRef.current) asideRef.current.style.width = `${widthRef.current}px`;
+      setWidth(widthRef.current);
+      setDragging(false);
+      useReader.getState().setSideResizing(false);
+    };
+
     window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
     return () => {
+      if (raf) cancelAnimationFrame(raf);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
       window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      useReader.getState().setSideResizing(false);
     };
   }, [dragging]);
 
@@ -62,12 +105,13 @@ export function SidePanel() {
 
   if (!open) return null;
   return (
-    <aside className="side" style={{ width }}>
+    <aside ref={asideRef} className="side" style={dragging ? undefined : { width }}>
       <div
         className={`side-resizer${dragging ? ' dragging' : ''}`}
         onPointerDown={(e) => {
-          startRef.current = { x: e.clientX, w: width };
+          startRef.current = { x: e.clientX, w: widthRef.current };
           setDragging(true);
+          useReader.getState().setSideResizing(true);
           e.preventDefault();
         }}
       />
