@@ -205,7 +205,6 @@ export function ChatPanel() {
   const [error, setError] = useState('');
   /** Whether to attach paper context (full text for normal papers, auto BM25 retrieval for 100+ page PDFs). */
   const [includeFullText, setIncludeFullText] = useState(true);
-  const [contextMeta, setContextMeta] = useState<{ mode: 'full' | 'bm25'; usedChars: number; selected: number; total: number } | null>(null);
   const [navOpen, setNavOpen] = useState(false);
   const [navQuery, setNavQuery] = useState('');
   const [collapsedState, setCollapsedState] = useState<{ scope: string; keys: Record<string, boolean> }>({ scope: '', keys: {} });
@@ -486,7 +485,6 @@ export function ChatPanel() {
           currentPage: (attached[0]?.pageIndex ?? useReader.getState().currentPage) + 1,
           fullLimit: CONTEXT_CHARS,
         });
-        setContextMeta({ mode: built.mode, usedChars: built.usedChars, selected: built.selectedPages.length, total: built.totalPages });
         paperContext = `\n\n<paper>\n${built.context}\n</paper>`;
       }
       ctrl.signal.throwIfAborted();
@@ -811,13 +809,6 @@ export function ChatPanel() {
           >
             <Icon name="crop" size={12} /> {cropMode ? '正在框选…' : '框选图表'}
           </button>
-          {includeFullText && contextMeta && (
-            <span className="hint chat-ctx-meta">
-              {contextMeta.mode === 'bm25'
-                ? `超长文档 · BM25 检索 ${contextMeta.selected}/${contextMeta.total} 页（约 ${Math.max(1, Math.round(contextMeta.usedChars / 4000))}k tokens）`
-                : `全文约 ${Math.max(1, Math.round(contextMeta.usedChars / 4000))}k tokens`}
-            </span>
-          )}
         </div>
         {pendingImages.length > 0 && (
           <>

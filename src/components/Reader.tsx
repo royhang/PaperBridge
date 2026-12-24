@@ -101,6 +101,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
           ? {
               currentPage: clamped,
               scale: stNow.scale,
+              fitWidth: stNow.fitWidth,
               viewMode: initialViewMode,
               sideTab: stNow.sideTab,
               sideOpen: stNow.sideOpen,
@@ -130,6 +131,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         saveReaderSnapshot(docId, {
           currentPage: st.currentPage,
           scale: st.scale,
+          fitWidth: st.fitWidth,
           viewMode: st.viewMode,
           sideTab: st.sideTab,
           sideOpen: st.sideOpen,
@@ -234,6 +236,8 @@ function Toolbar({ active }: { active: boolean }) {
   const pdf = useReader((s) => s.pdf);
   const scale = useReader((s) => s.scale);
   const setScale = useReader((s) => s.setScale);
+  const fitWidth = useReader((s) => s.fitWidth);
+  const setFitWidth = useReader((s) => s.setFitWidth);
   const page = useReader((s) => s.currentPage);
   const scrollTo = useReader((s) => s.scrollTo);
   const sideOpen = useReader((s) => s.sideOpen);
@@ -264,17 +268,6 @@ function Toolbar({ active }: { active: boolean }) {
   const n = pdf?.numPages ?? 0;
 
   const go = (p: number) => scrollTo(Math.max(0, Math.min(n - 1, p)));
-
-  const fitWidth = async () => {
-    if (!pdf) return;
-    const viewer = document.querySelector<HTMLElement>('.reader .viewer');
-    if (!viewer) return;
-    const first = await pdf.getPage(page + 1);
-    const vp = first.getViewport({ scale: 1 });
-    const cols = viewMode === 'dual' ? 2 : 1;
-    const avail = viewer.clientWidth - 36 - (cols - 1) * 14;
-    if (avail > 100) setScale(avail / (cols * vp.width));
-  };
 
   // keyboard shortcuts (only while this reader tab is visible)
   useEffect(() => {
@@ -396,7 +389,12 @@ function Toolbar({ active }: { active: boolean }) {
       <button className="icon-btn hide-phone" title="放大 (Ctrl +)" onClick={() => setScale(scale * 1.1)}>
         <Icon name="plus" size={16} />
       </button>
-      <button className="icon-btn hide-sm" title="适应页面宽度" onClick={() => void fitWidth()}>
+      <button
+        className={`icon-btn hide-sm${fitWidth ? ' active' : ''}`}
+        title={fitWidth ? '已开启适应页面宽度（展开目录或拖动侧栏时自动同步；再次点击或缩放可取消）' : '适应页面宽度（展开目录或拖动侧栏时自动同步）'}
+        aria-pressed={fitWidth}
+        onClick={() => setFitWidth(!fitWidth)}
+      >
         <Icon name="fit" size={15} />
       </button>
       <div className="sep" />

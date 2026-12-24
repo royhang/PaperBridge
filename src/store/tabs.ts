@@ -21,6 +21,7 @@ export type ActiveView =
 export interface ReaderSnapshot {
   currentPage: number;
   scale: number;
+  fitWidth?: boolean;
   viewMode: ViewMode;
   sideTab: SideTab;
   sideOpen: boolean;

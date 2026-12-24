@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { PDFDocumentProxy } from '../pdf/loader';
+import { clampReaderScale } from '../lib/fitWidth';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
 import type { PageDiag } from '../pdfout/translatePdf';
 import type { ChatImage } from '../providers/types';
@@ -71,6 +72,7 @@ interface ReaderStore {
   title: string;
   pdf: PDFDocumentProxy | null;
   scale: number;
+  fitWidth: boolean;
   currentPage: number;
   sideTab: SideTab;
   sideOpen: boolean;
@@ -149,6 +151,8 @@ interface ReaderStore {
   open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode) => void;
   close: () => void;
   setScale: (s: number) => void;
+  setFitWidth: (b: boolean) => void;
+  applyFitScale: (s: number) => void;
   setCurrentPage: (p: number) => void;
   setSideTab: (t: SideTab) => void;
   toggleSide: () => void;
@@ -174,6 +178,7 @@ export const useReader = create<ReaderStore>()((set) => ({
   title: '',
   pdf: null,
   scale: 1.3,
+  fitWidth: false,
   currentPage: 0,
   sideTab: 'translate',
   sideOpen: typeof window === 'undefined' ? true : window.innerWidth >= 900,
@@ -303,6 +308,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         pdf,
         currentPage: page,
         scale: snapshot?.scale ?? s.scale,
+        fitWidth: snapshot?.fitWidth ?? s.fitWidth,
         viewMode: snapshot?.viewMode ?? initialViewMode ?? 'original',
         sideTab: snapshot?.sideTab ?? s.sideTab,
         sideOpen: snapshot?.sideOpen ?? s.sideOpen,
@@ -348,7 +354,9 @@ export const useReader = create<ReaderStore>()((set) => ({
       searchActiveIndex: -1,
       searchIndexing: false,
     }),
-  setScale: (scale) => set({ scale: Math.min(4, Math.max(0.5, Math.round(scale * 100) / 100)) }),
+  setScale: (scale) => set({ scale: clampReaderScale(scale), fitWidth: false }),
+  setFitWidth: (fitWidth) => set({ fitWidth }),
+  applyFitScale: (scale) => set({ scale: clampReaderScale(scale) }),
   setCurrentPage: (currentPage) => set({ currentPage }),
   setSideTab: (sideTab) => set({ sideTab, sideOpen: true }),
   toggleSide: () => set((s) => ({ sideOpen: !s.sideOpen })),

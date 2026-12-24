@@ -8,6 +8,7 @@ import type { Paragraph } from '../pdf/types';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { cleanSelectedText } from '../lib/text';
+import { computeFitWidthScale } from '../lib/fitWidth';
 import { inkStrokeLayer } from '../lib/ink';
 import { computeCanvasDpr, viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
@@ -31,6 +32,8 @@ export function PdfView() {
   const docId = useReader((s) => s.docId)!;
   const scale = useReader((s) => s.scale);
   const setScale = useReader((s) => s.setScale);
+  const fitWidth = useReader((s) => s.fitWidth);
+  const applyFitScale = useReader((s) => s.applyFitScale);
   const setCurrentPage = useReader((s) => s.setCurrentPage);
   const setSelection = useReader((s) => s.setSelection);
   const scrollTarget = useReader((s) => s.scrollTarget);
@@ -223,6 +226,56 @@ export function PdfView() {
     c.scrollTo({ top: el.offsetTop + Math.max(y, -PAGE_GAP), behavior: 'smooth' });
   }, [scrollTarget, sizesReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ---- reactive fit-to-width sync (toolbar toggle, viewMode, outline/side panel toggle & drag resize)
+  const syncFitWidth = useCallback(() => {
+    const c = containerRef.current;
+    if (!c || c.clientWidth <= 100 || !sizes.length) return;
+    const curPage = useReader.getState().currentPage;
+    const pageWidth = sizes[Math.min(curPage, sizes.length - 1)]?.w ?? sizes[0]?.w ?? 0;
+    const next = computeFitWidthScale({
+      viewerWidth: c.clientWidth,
+      pageWidth,
+      cols: viewMode === 'dual' ? 2 : 1,
+    });
+    if (next !== null && Math.abs(next - useReader.getState().scale) >= 0.01) {
+      applyFitScale(next);
+    }
+  }, [sizes, viewMode, applyFitScale]);
+
+  useEffect(() => {
+    if (fitWidth && sizes.length > 0) syncFitWidth();
+  }, [fitWidth, docId, viewMode, sizes, sizesReady, syncFitWidth]);
+
+  useEffect(() => {
+    const c = containerRef.current;
+    if (!c) return;
+    let lastWidth = c.clientWidth;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (!useReader.getState().fitWidth) return;
+      const w = c.clientWidth;
+      if (w <= 100 || Math.abs(w - lastWidth) <= 1) return;
+      lastWidth = w;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (useReader.getState().fitWidth) syncFitWidth();
+      }, 75);
+    };
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(schedule);
+      ro.observe(c);
+    } else {
+      window.addEventListener('resize', schedule);
+    }
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (ro) ro.disconnect();
+      else window.removeEventListener('resize', schedule);
+    };
+  }, [syncFitWidth]);
+
   // ---- fit the width when the view mode changes (and on first open on iPad / narrow screens)
   const fitted = useRef('');
   useEffect(() => {
@@ -231,16 +284,23 @@ export function PdfView() {
     if (!c || !sizesReady || fitted.current === key) return;
     const first = !fitted.current.startsWith(`${docId}:`);
     fitted.current = key;
+    if (useReader.getState().fitWidth) return;
     const maxW = Math.max(...sizes.map((s) => s.w));
-    const cols = viewMode === 'dual' ? 2 : 1;
-    const fit = (c.clientWidth - 32 - (cols - 1) * PAGE_GAP - 16) / (cols * maxW);
+    const cols: 1 | 2 = viewMode === 'dual' ? 2 : 1;
+    const next = computeFitWidthScale({
+      viewerWidth: c.clientWidth,
+      pageWidth: maxW,
+      cols,
+      maxScale: cols === 2 ? undefined : 1.3,
+    });
+    if (next === null) return;
     if (first && viewMode === 'original') {
       // On desktop keep the user's zoom; on iPad portrait / Split View auto-fit so pages don't clip horizontally
-      if (c.clientWidth < 860 && fit > 0.5) setScale(Math.min(1.3, fit));
+      if (c.clientWidth < 860 && next > 0.5) applyFitScale(next);
       return;
     }
-    setScale(cols === 2 ? fit : Math.min(1.3, fit));
-  }, [viewMode, sizesReady, sizes, docId, setScale]);
+    applyFitScale(next);
+  }, [viewMode, sizesReady, sizes, docId, applyFitScale]);
 
   // ---- ctrl + wheel zoom & iPadOS two-finger pinch-to-zoom
   useEffect(() => {

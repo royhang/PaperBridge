@@ -75,6 +75,38 @@ describe('CropLayer & MarkdownBody render safety', () => {
     expect(html).toContain('<table>');
     expect(html).not.toContain('node=');
     expect(html).toContain('katex');
+    expect(html).toContain('katex-display');
     expect(html).toContain('91.2');
+  });
+
+  it('renders KaTeX subscripts/superscripts, safe inline sub/sup/br tags, and blocks unsafe HTML', () => {
+    const md = [
+      'KaTeX scripts: $x_{max}$ and $x^{t+1}$ and $L_{\\text{CE}}$.',
+      '',
+      'HTML tags: H<sub>2</sub>O, F<sub>1</sub>, 10<sup>-4</sup>, nested <sub>*i*</sub>.',
+      '',
+      'Unsafe: <script>alert(1)</script> <sub onclick="x">a</sub> and unmatched H<sub>2',
+      '',
+      'Link: [Paper](https://example.com)',
+      '',
+      '| Col | Val |',
+      '| --- | --- |',
+      '| A | line1<br>line2<br/>\\[x_i\\] |',
+    ].join('\n');
+    const html = renderToStaticMarkup(<MarkdownBody text={md} />);
+    expect(html).toContain('katex');
+    expect(html).toContain('<sub>2</sub>');
+    expect(html).toContain('<sub>1</sub>');
+    expect(html).toContain('<sup>-4</sup>');
+    expect(html).toContain('<sub><em>i</em></sub>');
+    expect(html).not.toContain('&lt;sub&gt;2&lt;/sub&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('&lt;script&gt;');
+    expect(html).not.toContain('onclick="x"');
+    expect(html).toContain('&lt;sub onclick=&quot;x&quot;&gt;');
+    expect(html).toContain('H&lt;sub&gt;2');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('<br/>');
   });
 });

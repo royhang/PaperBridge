@@ -866,6 +866,9 @@ a {
   overflow-wrap: anywhere;
   min-width: 0;
 }
+.result + .result {
+  margin-top: 0.65em;
+}
 .result > :first-child {
   margin-top: 0;
 }
@@ -874,6 +877,25 @@ a {
 }
 .result p {
   margin: 0 0 0.65em;
+}
+.result a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.result a:hover {
+  opacity: 0.85;
+}
+.result hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 0.9em 0;
+}
+.result strong {
+  font-weight: 650;
+}
+.result del {
+  color: var(--fg-muted);
 }
 .result h1,
 .result h2,
@@ -893,8 +915,20 @@ a {
   margin: 0.4em 0 0.7em;
   padding-left: 1.4em;
 }
+.result ul ul,
+.result ol ol,
+.result ul ol,
+.result ol ul {
+  margin: 0.25em 0;
+}
 .result li {
   margin-bottom: 0.28em;
+}
+.result li > p {
+  margin: 0 0 0.3em;
+}
+.result li > p:last-child {
+  margin-bottom: 0;
 }
 .result blockquote {
   margin: 0.55em 0;
@@ -910,12 +944,18 @@ a {
 .result pre {
   max-width: 100%;
   overflow-x: auto;
+  margin: 0.6em 0;
   background: var(--bg-sunken);
   border: 1px solid var(--border);
   padding: 8px 10px;
   border-radius: 6px;
   font-size: 0.86em;
   line-height: 1.5;
+}
+.result pre code {
+  word-break: normal;
+  overflow-wrap: normal;
+  font-size: inherit;
 }
 .result code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -926,6 +966,21 @@ a {
   border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
   padding: 1px 4px;
   border-radius: 4px;
+}
+.result sub,
+.result sup {
+  font-size: 0.74em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+.result sup {
+  top: -0.42em;
+}
+.result sub {
+  bottom: -0.22em;
 }
 .md-table-wrap {
   width: 100%;
@@ -948,19 +1003,36 @@ a {
 .result td,
 .result th {
   border: 1px solid var(--border);
-  padding: 5px 9px;
+  padding: 6px 9px;
   max-width: 280px;
+  vertical-align: top;
+  word-break: normal;
   overflow-wrap: break-word;
+}
+.result tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--bg-sunken) 42%, transparent);
 }
 .result .katex {
   color: inherit;
+  font-size: 1.05em;
+  line-height: 1.25;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+.result .katex * {
+  word-break: normal;
+  overflow-wrap: normal;
 }
 .result .katex-display {
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 4px 0;
-  margin: 0.5em 0;
+  padding: 8px 2px;
+  margin: 0.6em 0;
+  -webkit-overflow-scrolling: touch;
+}
+.result .katex-display > .katex {
+  font-size: 1.08em;
 }
 .history-item {
   border-top: 1px solid var(--border);
@@ -1233,7 +1305,7 @@ a {
   font-family: var(--font-read);
   color: var(--fg);
   line-height: 1.72;
-  padding: 2px 2px;
+  padding: 2px 4px;
   min-width: 0;
 }
 .chat-ans-part + .chat-ans-part {
@@ -1324,10 +1396,6 @@ a {
 .chat-toggle-pill.active {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
-}
-.chat-ctx-meta {
-  font-size: 11px;
-  line-height: 1.4;
 }
 .chat-compose {
   display: flex;
