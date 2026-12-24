@@ -3,6 +3,9 @@ import type { PDFDocumentProxy } from '../pdf/loader';
 import type { ChatImage, ChatMessage } from '../providers/types';
 
 export const MAX_CHAT_IMAGE_DIM = 1600;
+export const THUMB_MAX_DIM = 360;
+export const THUMB_JPEG_QUALITY = 0.82;
+export const MAX_THUMB_CACHE_ENTRIES = 120;
 export const MAX_PENDING_IMAGES = 4;
 export const MAX_HISTORY_IMAGES = 4;
 export const MIN_CROP_PX = 16;
@@ -102,6 +105,140 @@ export function parseImageDataUrl(dataUrl: string): Pick<ChatImage, 'mimeType' |
 
 export function imageDataUrl(img: ChatImage): string {
   return `data:${img.mimeType};base64,${img.data}`;
+}
+
+/** Compute displayed thumbnail box preserving aspect ratio without upscaling. */
+export function computeThumbBox(
+  width?: number,
+  height?: number,
+  maxW = 180,
+  maxH = 130,
+): { width: number; height: number } | null {
+  if (!(width && width > 0 && height && height > 0)) return null;
+  const ratio = Math.min(1, maxW / width, maxH / height);
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio)),
+  };
+}
+
+/** Cheap deterministic fingerprint so cached thumbnails survive Dexie object recreation. */
+export function chatImageKey(img: ChatImage): string {
+  const { mimeType, data } = img;
+  return `${mimeType}:${data.length}:${data.slice(0, 48)}:${data.slice(-48)}`;
+}
+
+const thumbCache = new Map<string, string>();
+const thumbInflight = new Map<string, Promise<string>>();
+
+function setThumbCache(key: string, url: string) {
+  if (thumbCache.has(key)) thumbCache.delete(key);
+  thumbCache.set(key, url);
+  while (thumbCache.size > MAX_THUMB_CACHE_ENTRIES) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest === undefined) break;
+    thumbCache.delete(oldest);
+  }
+}
+
+/** Synchronously return a cached (or already-small) thumbnail data URL, or `null` if downscaling is needed. */
+export function peekChatThumbUrl(img: ChatImage): string | null {
+  if (img.width && img.height && Math.max(img.width, img.height) <= THUMB_MAX_DIM) {
+    return imageDataUrl(img);
+  }
+  const key = chatImageKey(img);
+  const hit = thumbCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU order.
+  thumbCache.delete(key);
+  thumbCache.set(key, hit);
+  return hit;
+}
+
+/** Decode and downscale a large base64 chat image into a cached 2x-retina thumbnail data URL. */
+export function getChatThumbUrl(img: ChatImage, maxDim = THUMB_MAX_DIM): Promise<string> {
+  if (maxDim === THUMB_MAX_DIM) {
+    const immediate = peekChatThumbUrl(img);
+    if (immediate) return Promise.resolve(immediate);
+  }
+  const key = maxDim === THUMB_MAX_DIM ? chatImageKey(img) : `${chatImageKey(img)}@${maxDim}`;
+  const hit = thumbCache.get(key);
+  if (hit) {
+    thumbCache.delete(key);
+    thumbCache.set(key, hit);
+    return Promise.resolve(hit);
+  }
+  const inflight = thumbInflight.get(key);
+  if (inflight) return inflight;
+
+  const fullUrl = imageDataUrl(img);
+  if (typeof document === 'undefined' || typeof HTMLCanvasElement === 'undefined') {
+    return Promise.resolve(fullUrl);
+  }
+
+  const job = (async () => {
+    const canvas = document.createElement('canvas');
+    try {
+      let srcW = 0;
+      let srcH = 0;
+      if (typeof createImageBitmap === 'function' && typeof fetch === 'function') {
+        const blob = await fetch(fullUrl).then((r) => r.blob());
+        const bmp = await createImageBitmap(blob);
+        try {
+          srcW = bmp.width;
+          srcH = bmp.height;
+          if (Math.max(srcW, srcH) <= maxDim) {
+            setThumbCache(key, fullUrl);
+            return fullUrl;
+          }
+          const { width, height } = computeScaledDimensions(srcW, srcH, maxDim);
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return fullUrl;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(bmp, 0, 0, width, height);
+        } finally {
+          bmp.close();
+        }
+      } else {
+        const el = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error('无法解码缩略图'));
+          im.src = fullUrl;
+        });
+        srcW = el.naturalWidth || el.width;
+        srcH = el.naturalHeight || el.height;
+        if (Math.max(srcW, srcH) <= maxDim) {
+          setThumbCache(key, fullUrl);
+          return fullUrl;
+        }
+        const { width, height } = computeScaledDimensions(srcW, srcH, maxDim);
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return fullUrl;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(el, 0, 0, width, height);
+      }
+      const thumbUrl = canvas.toDataURL('image/jpeg', THUMB_JPEG_QUALITY);
+      const out = parseImageDataUrl(thumbUrl) ? thumbUrl : fullUrl;
+      setThumbCache(key, out);
+      return out;
+    } catch {
+      setThumbCache(key, fullUrl);
+      return fullUrl;
+    } finally {
+      canvas.width = canvas.height = 0;
+      thumbInflight.delete(key);
+    }
+  })();
+
+  thumbInflight.set(key, job);
+  return job;
 }
 
 /**

@@ -6,9 +6,12 @@ import { buildPaperContext, type PageText } from '../../lib/bm25';
 import {
   FIGURE_QUICK_PROMPTS,
   MAX_PENDING_IMAGES,
+  computeThumbBox,
   encodeImageFile,
   formatChatErrorWithVisionHint,
+  getChatThumbUrl,
   imageDataUrl,
+  peekChatThumbUrl,
   prepareMultimodalHistory,
 } from '../../lib/chatImage';
 import { buildChatSystemPrompt, CHAT_MODE_TEMPERATURE } from '../../lib/chatPrompt';
@@ -53,6 +56,56 @@ interface ChatTurnCardProps {
   onToggleCollapse: (key: string) => void;
   onPreviewImg: (img: ChatImage) => void;
 }
+
+const ChatThumbImg = memo(function ChatThumbImg({
+  img,
+  alt,
+  className,
+}: {
+  img: ChatImage;
+  alt: string;
+  className?: string;
+}) {
+  const box = computeThumbBox(img.width, img.height);
+  const [resolved, setResolved] = useState<{ img: ChatImage; src: string } | null>(() => {
+    const hit = peekChatThumbUrl(img);
+    return hit ? { img, src: hit } : null;
+  });
+
+  const cached = resolved?.img === img ? resolved.src : peekChatThumbUrl(img);
+
+  useEffect(() => {
+    if (peekChatThumbUrl(img)) return;
+    let cancelled = false;
+    void getChatThumbUrl(img).then((url) => {
+      if (!cancelled) setResolved({ img, src: url });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [img]);
+
+  if (!cached) {
+    return (
+      <span
+        className="msg-img-placeholder"
+        style={box ? { width: box.width, height: box.height } : undefined}
+        aria-label={alt}
+      />
+    );
+  }
+  return (
+    <img
+      src={cached}
+      alt={alt}
+      className={className}
+      width={box?.width}
+      height={box?.height}
+      decoding="async"
+      loading="eager"
+    />
+  );
+});
 
 const ChatTurnCard = memo(function ChatTurnCard({
   turn,
@@ -126,8 +179,8 @@ const ChatTurnCard = memo(function ChatTurnCard({
                     title={img.pageIndex !== undefined ? `点击放大查看（第 ${img.pageIndex + 1} 页截图）` : '点击放大查看'}
                     onClick={() => onPreviewImg(img)}
                   >
-                    <img
-                      src={imageDataUrl(img)}
+                    <ChatThumbImg
+                      img={img}
                       alt={img.pageIndex !== undefined ? `第 ${img.pageIndex + 1} 页图表` : '图表截图'}
                       className="msg-img-thumb"
                     />
@@ -238,6 +291,8 @@ export function ChatPanel() {
   const docPagesRef = useRef<{ docId: string; pages: PageText[] } | null>(null);
   const docPagesPromiseRef = useRef<{ docId: string; promise: Promise<PageText[]> } | null>(null);
   const stickToBottomRef = useRef(true);
+  const isAtBottomRef = useRef(true);
+  const activeTurnRef = useRef(1);
   const streamRafRef = useRef(0);
   const scrollRafRef = useRef(0);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -357,20 +412,26 @@ export function ChatPanel() {
       if (!el) return;
       const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
       stickToBottomRef.current = nearBottom;
-      setIsAtBottom(nearBottom);
-
-      const sections = el.querySelectorAll<HTMLElement>('[data-turn]');
-      if (sections.length === 0) return;
-      const probeTop = el.getBoundingClientRect().top + Math.min(80, el.clientHeight * 0.25);
-      let current = 1;
-      for (const sec of sections) {
-        if (sec.getBoundingClientRect().top <= probeTop) {
-          current = Number(sec.dataset.turn) || current;
-        } else {
-          break;
-        }
+      if (isAtBottomRef.current !== nearBottom) {
+        isAtBottomRef.current = nearBottom;
+        setIsAtBottom(nearBottom);
       }
-      setActiveTurn(current);
+
+      const sections = el.getElementsByClassName('chat-turn');
+      if (sections.length === 0) return;
+      const probeTop = el.scrollTop + Math.min(80, el.clientHeight * 0.25);
+      let lo = 0;
+      let hi = sections.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if ((sections[mid] as HTMLElement).offsetTop <= probeTop) lo = mid;
+        else hi = mid - 1;
+      }
+      const current = Number((sections[lo] as HTMLElement).dataset.turn) || 1;
+      if (activeTurnRef.current !== current) {
+        activeTurnRef.current = current;
+        setActiveTurn(current);
+      }
     });
   }, []);
 
@@ -378,6 +439,7 @@ export function ChatPanel() {
     const el = listRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
+    isAtBottomRef.current = true;
     setIsAtBottom(true);
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
   }, []);
@@ -416,7 +478,9 @@ export function ChatPanel() {
       }
       if (closeDrawer) setNavOpen(false);
       stickToBottomRef.current = false;
+      isAtBottomRef.current = false;
       setIsAtBottom(false);
+      activeTurnRef.current = turnNumber;
       setActiveTurn(turnNumber);
       setFlashTurn(turnNumber);
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -458,6 +522,7 @@ export function ChatPanel() {
     let out = '';
     let requestHasImages = attached.length > 0;
     stickToBottomRef.current = true;
+    isAtBottomRef.current = true;
     setIsAtBottom(true);
     setStreamStage(useFull ? 'context' : 'waiting');
     setStreaming('');
@@ -821,7 +886,7 @@ export function ChatPanel() {
                     title="点击放大查看"
                     onClick={() => setPreviewImg(img)}
                   >
-                    <img src={imageDataUrl(img)} alt={`待发送图表 ${idx + 1}`} />
+                    <img src={imageDataUrl(img)} alt={`待发送图表 ${idx + 1}`} decoding="async" />
                     {img.pageIndex !== undefined && <span className="chat-thumb-badge">p.{img.pageIndex + 1}</span>}
                   </button>
                   <button

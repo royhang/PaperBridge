@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../providers/types';
 import {
+  chatImageKey,
   computePdfCropRenderPlan,
   computeScaledDimensions,
+  computeThumbBox,
   formatChatErrorWithVisionHint,
+  getChatThumbUrl,
   imageDataUrl,
   isVisionUnsupportedError,
   normalizeCropRect,
   parseImageDataUrl,
+  peekChatThumbUrl,
   prepareMultimodalHistory,
 } from '../chatImage';
 
@@ -80,5 +84,26 @@ describe('chatImage helpers', () => {
     expect(isVisionUnsupportedError('429: Rate limit exceeded')).toBe(false);
     expect(formatChatErrorWithVisionHint(raw, false)).toBe(raw);
     expect(formatChatErrorWithVisionHint(raw, true)).toContain('切换为支持视觉的模型');
+  });
+
+  it('computes thumbnail boxes preserving aspect ratio without upscaling', () => {
+    expect(computeThumbBox(undefined, 600)).toBeNull();
+    expect(computeThumbBox(0, 600)).toBeNull();
+    expect(computeThumbBox(120, 80)).toEqual({ width: 120, height: 80 });
+    expect(computeThumbBox(1600, 800)).toEqual({ width: 180, height: 90 });
+    expect(computeThumbBox(800, 1600)).toEqual({ width: 65, height: 130 });
+  });
+
+  it('generates stable thumbnail cache keys and handles fast-path / fallback safely', async () => {
+    const a = { mimeType: 'image/jpeg' as const, data: 'A'.repeat(200), width: 1600, height: 900 };
+    const b = { mimeType: 'image/jpeg' as const, data: 'B'.repeat(200), width: 1600, height: 900 };
+    const small = { mimeType: 'image/png' as const, data: 'iVBOR', width: 200, height: 150 };
+
+    expect(chatImageKey(a)).toBe(chatImageKey({ ...a }));
+    expect(chatImageKey(a)).not.toBe(chatImageKey(b));
+    expect(peekChatThumbUrl(small)).toBe(imageDataUrl(small));
+    expect(await getChatThumbUrl(small)).toBe(imageDataUrl(small));
+    expect(peekChatThumbUrl(a)).toBeNull();
+    expect(await getChatThumbUrl(a)).toBe(imageDataUrl(a));
   });
 });
