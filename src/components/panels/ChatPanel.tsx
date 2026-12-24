@@ -13,6 +13,7 @@ import {
   imageDataUrl,
   peekChatThumbUrl,
   prepareMultimodalHistory,
+  selectApiChatHistory,
 } from '../../lib/chatImage';
 import { buildChatSystemPrompt, CHAT_MODE_TEMPERATURE } from '../../lib/chatPrompt';
 import { splitStreamingMarkdown } from '../../lib/chatStream';
@@ -554,7 +555,7 @@ export function ChatPanel() {
       }
       ctrl.signal.throwIfAborted();
       setStreamStage('waiting');
-      const apiHistory = prepareMultimodalHistory(history.slice(-20));
+      const apiHistory = prepareMultimodalHistory(selectApiChatHistory(history));
       requestHasImages = apiHistory.some((m) => !!m.images?.length);
       const mode = s.chatMode ?? 'extended';
       const system = buildChatSystemPrompt({

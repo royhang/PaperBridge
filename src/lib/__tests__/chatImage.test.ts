@@ -13,6 +13,7 @@ import {
   parseImageDataUrl,
   peekChatThumbUrl,
   prepareMultimodalHistory,
+  selectApiChatHistory,
 } from '../chatImage';
 
 describe('chatImage helpers', () => {
@@ -105,5 +106,22 @@ describe('chatImage helpers', () => {
     expect(await getChatThumbUrl(small)).toBe(imageDataUrl(small));
     expect(peekChatThumbUrl(a)).toBeNull();
     expect(await getChatThumbUrl(a)).toBe(imageDataUrl(a));
+  });
+
+  it('selects at most 4 prior messages plus current message and strips leading orphaned assistant turns', () => {
+    const u = (n: number): ChatMessage => ({ role: 'user', content: `u${n}` });
+    const a = (n: number): ChatMessage => ({ role: 'assistant', content: `a${n}` });
+
+    // Short history kept intact
+    const short = [u(1), a(1), u(2)];
+    expect(selectApiChatHistory(short)).toEqual(short);
+
+    // Long alternating history keeps 4 prior messages (2 Q&A turns) + current user message
+    const long = [u(1), a(1), u(2), a(2), u(3), a(3), u(4)];
+    expect(selectApiChatHistory(long)).toEqual([u(2), a(2), u(3), a(3), u(4)]);
+
+    // Slice landing on an assistant message drops leading orphaned assistant turn
+    const orphaned = [u(1), a(1), u(2), a(2), u(3), u(4), a(4), u(5)];
+    expect(selectApiChatHistory(orphaned)).toEqual([u(3), u(4), a(4), u(5)]);
   });
 });

@@ -8,6 +8,7 @@ export const THUMB_JPEG_QUALITY = 0.82;
 export const MAX_THUMB_CACHE_ENTRIES = 120;
 export const MAX_PENDING_IMAGES = 4;
 export const MAX_HISTORY_IMAGES = 4;
+export const MAX_PRIOR_HISTORY_MESSAGES = 4;
 export const MIN_CROP_PX = 16;
 export const JPEG_QUALITY = 0.88;
 
@@ -239,6 +240,23 @@ export function getChatThumbUrl(img: ChatImage, maxDim = THUMB_MAX_DIM): Promise
 
   thumbInflight.set(key, job);
   return job;
+}
+
+/**
+ * Select at most `maxPrior` prior history messages plus the current user message for API requests,
+ * dropping any leading orphaned `assistant` message so providers requiring a `user` start stay valid.
+ */
+export function selectApiChatHistory(
+  history: ChatMessage[],
+  maxPrior = MAX_PRIOR_HISTORY_MESSAGES,
+): ChatMessage[] {
+  const limit = Math.max(0, maxPrior) + 1;
+  const sliced = history.length > limit ? history.slice(-limit) : history.slice();
+  let start = 0;
+  while (start < sliced.length - 1 && sliced[start].role === 'assistant') {
+    start++;
+  }
+  return start > 0 ? sliced.slice(start) : sliced;
 }
 
 /**
