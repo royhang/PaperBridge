@@ -302,7 +302,6 @@ export const useSync = create<SyncStore>()(
         settingsUpdatedAt: s.settingsUpdatedAt,
         lastSyncAt: s.lastSyncAt,
         lastRevision: s.lastRevision,
-        tombstones: s.tombstones,
         dirtySeq: s.dirtySeq,
         dirty: s.dirty,
         dirtyTombstones: s.dirtyTombstones,

@@ -3,7 +3,7 @@ import 'pdfjs-dist/web/pdf_viewer.css';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { openPdf, pdfjs, sharedWorker, type PDFDocumentProxy } from '../pdf/loader';
-import { hydratePageFromCache, pageParagraphs, resumeFullText, runFullText } from '../services/fulltext';
+import { ensureTranslatedPageRendered, hydratePageFromCache, pageParagraphs, resumeFullText, runFullText, touchRenderedPage } from '../services/fulltext';
 import type { Paragraph } from '../pdf/types';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
@@ -25,6 +25,14 @@ interface Size {
 const PAGE_GAP = 14;
 const EMPTY_NOTES: NoteRecord[] = [];
 const EMPTY_INKS: InkStroke[] = [];
+
+function releaseCanvasHolder(holder: HTMLElement | null) {
+  if (!holder) return;
+  for (const c of holder.querySelectorAll('canvas')) {
+    c.width = c.height = 0;
+  }
+  holder.replaceChildren();
+}
 
 
 export function PdfView() {
@@ -637,15 +645,15 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
 
   useEffect(() => {
     if (!visible) {
-      const old = canvasHolder.current?.querySelector('canvas');
-      if (old) old.width = old.height = 0; // release the backing store right away
-      canvasHolder.current?.replaceChildren();
+      releaseCanvasHolder(canvasHolder.current);
       textRef.current?.replaceChildren();
       // let pdf.js drop operator lists / page-local objects for evicted pages
       pdf.getPage(index + 1).then((pg) => pg.cleanup()).catch(() => {});
       return;
     }
     let cancelled = false;
+    let canvas: HTMLCanvasElement | null = null;
+    let mounted = false;
     let renderTask: ReturnType<Awaited<ReturnType<PDFDocumentProxy['getPage']>>['render']> | null = null;
     let textLayer: InstanceType<typeof pdfjs.TextLayer> | null = null;
     let tlTimer: ReturnType<typeof setTimeout> | null = null;
@@ -654,12 +662,13 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
       if (cancelled) return;
       const vp = page.getViewport({ scale });
       const dpr = computeCanvasDpr(vp.width, vp.height);
-      const canvas = document.createElement('canvas');
-      canvas.className = 'page-canvas';
-      canvas.width = Math.floor(vp.width * dpr);
-      canvas.height = Math.floor(vp.height * dpr);
+      const nextCanvas = document.createElement('canvas');
+      canvas = nextCanvas;
+      nextCanvas.className = 'page-canvas';
+      nextCanvas.width = Math.floor(vp.width * dpr);
+      nextCanvas.height = Math.floor(vp.height * dpr);
       renderTask = page.render({
-        canvas,
+        canvas: nextCanvas,
         viewport: vp,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
       });
@@ -670,7 +679,11 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
         throw e;
       }
       if (cancelled) return;
-      canvasHolder.current?.replaceChildren(canvas); // swap only when ready → no flash on zoom
+      const holder = canvasHolder.current;
+      if (!holder) return;
+      releaseCanvasHolder(holder);
+      holder.append(nextCanvas); // swap only when ready → no flash on zoom, old backing store freed right away
+      mounted = true;
       setRendered(true);
 
       const tl = textRef.current;
@@ -696,6 +709,7 @@ const PageView = memo(function PageView({ index, size, scale, pdf, docId, observ
       if (tlTimer) clearTimeout(tlTimer);
       renderTask?.cancel();
       textLayer?.cancel();
+      if (canvas && !mounted) canvas.width = canvas.height = 0;
     };
   }, [visible, scale, pdf, index]);
 
@@ -820,6 +834,7 @@ type PageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
 /** Render a pdf.js page (canvas + selectable text layer) into the given holders. Returns a canceller. */
 function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, textHolder: HTMLElement | null, onDone: () => void): () => void {
   let cancelled = false;
+  let mounted = false;
   const vp = page.getViewport({ scale });
   const dpr = computeCanvasDpr(vp.width, vp.height);
   const canvas = document.createElement('canvas');
@@ -837,7 +852,9 @@ function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, tex
       throw e;
     }
     if (cancelled) return;
-    canvasHolder.replaceChildren(canvas);
+    releaseCanvasHolder(canvasHolder);
+    canvasHolder.append(canvas);
+    mounted = true;
     onDone();
     if (!textHolder) return;
     await new Promise<void>((r) => {
@@ -860,6 +877,7 @@ function drawPage(page: PageProxy, scale: number, canvasHolder: HTMLElement, tex
     if (tlTimer) clearTimeout(tlTimer);
     task.cancel();
     textLayer?.cancel();
+    if (!mounted) canvas.width = canvas.height = 0;
   };
 }
 
@@ -885,7 +903,7 @@ const TransPageView = memo(function TransPageView({
   const running = useReader((s) => s.fullTextRunning);
   const paused = useReader((s) => s.fullTextPaused);
   const transVersion = useReader((s) => s.transVersion);
-  const hydrated = useRef(-1);
+  const hydrateRef = useRef<{ version: number; status: 'idle' | 'loading' | 'done' }>({ version: -1, status: 'idle' });
   const w = Math.floor(size.w * scale);
   const h = Math.floor(size.h * scale);
   const showOriginal = st?.status === 'skipped';
@@ -905,12 +923,35 @@ const TransPageView = memo(function TransPageView({
     });
   }, [observePage]);
 
-  // show cached translations without any API call
+  // Show cached translations without any API call; only mark complete after hydration succeeds.
   useEffect(() => {
-    if (!visible || st || hydrated.current === transVersion) return;
-    hydrated.current = transVersion;
-    void hydratePageFromCache(index).catch((e) => console.error('hydrate page', index, e));
+    if (!visible || st) return;
+    if (hydrateRef.current.version !== transVersion) {
+      hydrateRef.current = { version: transVersion, status: 'idle' };
+    }
+    if (hydrateRef.current.status !== 'idle') return;
+    hydrateRef.current.status = 'loading';
+    const ver = transVersion;
+    void hydratePageFromCache(index).then(
+      () => {
+        if (hydrateRef.current.version === ver) hydrateRef.current.status = 'done';
+      },
+      (e) => {
+        console.error('hydrate page', index, e);
+        if (hydrateRef.current.version === ver) hydrateRef.current.status = 'idle';
+      },
+    );
   }, [visible, st, transVersion, index]);
+
+  // Rebuild LRU-evicted translated page bytes seamlessly from local cache without calling paid APIs.
+  useEffect(() => {
+    if (!visible) return;
+    if (st?.status === 'done' && !st.bytes) {
+      void ensureTranslatedPageRendered(index).catch((e) => console.error('re-render translated page', index, e));
+    } else if (st?.status === 'done' && st.bytes) {
+      touchRenderedPage(index);
+    }
+  }, [visible, st, index]);
 
   // Effect A: open translated page PDF only when visible/bytes change (NOT on scale change)
   useEffect(() => {
@@ -932,9 +973,7 @@ const TransPageView = memo(function TransPageView({
   useEffect(() => {
     const holder = canvasHolder.current;
     if (!visible || !holder || (!bytes && !showOriginal)) {
-      const old = holder?.querySelector('canvas');
-      if (old) old.width = old.height = 0;
-      holder?.replaceChildren();
+      releaseCanvasHolder(holder);
       textRef.current?.replaceChildren();
       return;
     }

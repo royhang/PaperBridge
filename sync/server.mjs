@@ -15,31 +15,118 @@
  *   INVITE_CODE=          optional signup invite code
  *   MAX_PDF_MB=150        max single PDF size
  *   MAX_SYNC_MB=64        max JSON merge payload size
+ *   MAX_USER_STORAGE_MB=0 per-account deduplicated PDF quota (0 = unlimited)
+ *   AUTH_RATE_LIMIT=1     set 0 to disable auth rate limiting (tests only)
  */
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gzip } from 'node:zlib';
+
+const scryptAsync = promisify(scrypt);
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
 
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const MAX_TOKENS_PER_USER = 16;
+const MAX_CONCURRENT_SCRYPT = 8;
+
+let activeScrypt = 0;
+const scryptWaiters = [];
+
+async function runScrypt(password, salt) {
+  if (activeScrypt >= MAX_CONCURRENT_SCRYPT) {
+    await new Promise((res) => scryptWaiters.push(res));
+  }
+  activeScrypt++;
+  try {
+    return await scryptAsync(password, salt, 64);
+  } finally {
+    activeScrypt--;
+    scryptWaiters.shift()?.();
+  }
+}
 
 function sha256(s) {
   return createHash('sha256').update(s).digest('hex');
 }
 
-function hashPassword(password, salt = randomBytes(16).toString('hex')) {
-  const hash = scryptSync(password, salt, 64).toString('hex');
-  return { salt, hash };
+function timingSafeEqualStr(a, b) {
+  const ha = createHash('sha256').update(String(a ?? '')).digest();
+  const hb = createHash('sha256').update(String(b ?? '')).digest();
+  return timingSafeEqual(ha, hb);
 }
 
-function verifyPassword(password, salt, expectedHex) {
-  const actual = scryptSync(password, salt, 64);
+async function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  const buf = await runScrypt(password, salt);
+  return { salt, hash: buf.toString('hex') };
+}
+
+async function verifyPassword(password, salt, expectedHex) {
+  const actual = await runScrypt(password, salt);
   const expected = Buffer.from(expectedHex, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function createKeyedSerialLock() {
+  const tails = new Map();
+  return (key, fn) => {
+    const prev = tails.get(key) ?? Promise.resolve();
+    const result = prev.then(fn, fn);
+    const tail = result.then(() => undefined, () => undefined);
+    tails.set(key, tail);
+    tail.then(() => {
+      if (tails.get(key) === tail) tails.delete(key);
+    });
+    return result;
+  };
+}
+
+function createRateLimiter({ maxBuckets = 4096 } = {}) {
+  const buckets = new Map();
+  const prune = (now) => {
+    for (const [k, entry] of buckets) {
+      if (entry.maxWindowMs > 0) {
+        const cutoff = now - entry.maxWindowMs;
+        while (entry.hits.length > 0 && entry.hits[0] <= cutoff) entry.hits.shift();
+      }
+      if (entry.hits.length === 0) buckets.delete(k);
+    }
+    while (buckets.size > maxBuckets) {
+      const oldest = buckets.keys().next().value;
+      if (oldest === undefined) break;
+      buckets.delete(oldest);
+    }
+  };
+  return {
+    check(key, limit, windowMs, now = Date.now()) {
+      const cutoff = now - windowMs;
+      let entry = buckets.get(key);
+      if (!entry) {
+        entry = { hits: [], maxWindowMs: windowMs };
+      } else {
+        buckets.delete(key);
+        if (windowMs > entry.maxWindowMs) entry.maxWindowMs = windowMs;
+        while (entry.hits.length > 0 && entry.hits[0] <= cutoff) entry.hits.shift();
+      }
+      if (entry.hits.length >= limit) {
+        buckets.set(key, entry);
+        if (buckets.size > maxBuckets) prune(now);
+        const oldestHit = entry.hits[0];
+        return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((oldestHit + windowMs - now) / 1000)) };
+      }
+      entry.hits.push(now);
+      if (entry.hits.length > limit) entry.hits.splice(0, entry.hits.length - limit);
+      buckets.set(key, entry);
+      if (buckets.size > maxBuckets) prune(now);
+      return { allowed: true, retryAfterSec: 0 };
+    },
+  };
 }
 
 function atomicWriteJson(file, data) {
@@ -127,11 +214,12 @@ function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs
       deleted[id] = n;
       delRevs[id] = nextRev;
       changed = true;
-      const cur = merged[id];
-      if (cur && n > tsOf(cur)) {
-        delete merged[id];
-        delete itemRevs[id];
-      }
+    }
+    const cur = merged[id];
+    if (cur && (deleted[id] ?? 0) >= tsOf(cur)) {
+      delete merged[id];
+      delete itemRevs[id];
+      changed = true;
     }
   }
 
@@ -161,8 +249,8 @@ function mergeTable(serverMap, clientMap, serverDel, clientDel, tsOf, serverRevs
     const a = merged[id];
     const bTs = tsOf(b);
     const delTs = deleted[id] ?? 0;
-    if (delTs > bTs) {
-      if (a && delTs > tsOf(a)) {
+    if (delTs > 0 && delTs >= bTs) {
+      if (a && delTs >= tsOf(a)) {
         delete merged[id];
         delete itemRevs[id];
         changed = true;
@@ -331,17 +419,18 @@ function corsHeaders() {
   };
 }
 
-function sendJson(res, status, body, req = null) {
+async function sendJson(res, status, body, req = null, extraHeaders = {}) {
   const raw = Buffer.from(JSON.stringify(body));
   const acceptsGzip = !!req && /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''));
   const useGzip = acceptsGzip && raw.length > 1024;
-  const buf = useGzip ? gzipSync(raw, { level: 6 }) : raw;
+  const buf = useGzip ? await gzipAsync(raw, { level: 6 }) : raw;
   res.writeHead(status, {
     ...corsHeaders(),
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(buf.length),
     'Cache-Control': 'no-store',
     ...(useGzip ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
+    ...extraHeaders,
   });
   res.end(buf);
 }
@@ -362,7 +451,7 @@ async function readJsonBody(req, maxBytes) {
   if (!buf.length) return {};
   if (String(req.headers['content-encoding'] ?? '').toLowerCase() === 'gzip') {
     try {
-      buf = gunzipSync(buf, { maxOutputLength: maxBytes });
+      buf = await gunzipAsync(buf, { maxOutputLength: maxBytes });
     } catch {
       const err = new Error('Invalid gzip payload');
       err.status = 400;
@@ -452,6 +541,89 @@ export function gcOrphanBlobs(dataDir, opts = {}) {
   return { removed, freedBytes, referenced: referenced.size, aborted: false };
 }
 
+/**
+ * Non-blocking async variant of `gcOrphanBlobs` used by server timers.
+ * Yields to the event loop between user state reads so large multi-user servers stay responsive.
+ */
+export async function gcOrphanBlobsAsync(dataDir, opts = {}) {
+  const usersDir = join(dataDir, 'users');
+  const blobsDir = join(dataDir, 'blobs');
+  const graceMs = Math.max(0, Number(opts.graceMs ?? 600_000));
+  const now = opts.now ?? Date.now();
+  const getRefVersion = typeof opts.getRefVersion === 'function' ? opts.getRefVersion : null;
+  if (!existsSync(blobsDir)) return { removed: 0, freedBytes: 0, referenced: 0, aborted: false };
+
+  const startRefVersion = getRefVersion ? getRefVersion() : 0;
+  const referenced = new Set();
+  if (existsSync(usersDir)) {
+    const userFiles = await readdir(usersDir);
+    for (const name of userFiles) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const st = JSON.parse(await readFile(join(usersDir, name), 'utf8'));
+        for (const doc of Object.values(st?.docs ?? {})) {
+          if (doc && typeof doc.hash === 'string' && HASH_RE.test(doc.hash)) {
+            referenced.add(doc.hash);
+          }
+        }
+      } catch {
+        return { removed: 0, freedBytes: 0, referenced: referenced.size, aborted: true };
+      }
+      await new Promise((r) => setImmediate(r));
+      if (getRefVersion && getRefVersion() !== startRefVersion) {
+        return { removed: 0, freedBytes: 0, referenced: referenced.size, aborted: true };
+      }
+    }
+  }
+
+  let removed = 0;
+  let freedBytes = 0;
+  const tmpGraceMs = Math.max(graceMs, 60_000);
+  const blobNames = await readdir(blobsDir);
+  for (const name of blobNames) {
+    if (getRefVersion && getRefVersion() !== startRefVersion) {
+      return { removed, freedBytes, referenced: referenced.size, aborted: true };
+    }
+    const full = join(blobsDir, name);
+    let st;
+    try {
+      st = await stat(full);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+
+    if (name.endsWith('.tmp')) {
+      if (now - st.mtimeMs >= tmpGraceMs) {
+        try {
+          unlinkSync(full);
+          removed++;
+          freedBytes += st.size;
+        } catch {
+          /* ignore race */
+        }
+      }
+      continue;
+    }
+
+    if (!HASH_RE.test(name)) continue;
+    if (referenced.has(name)) continue;
+    if (now - st.mtimeMs < graceMs) continue;
+
+    if (getRefVersion && getRefVersion() !== startRefVersion) {
+      return { removed, freedBytes, referenced: referenced.size, aborted: true };
+    }
+    try {
+      unlinkSync(full);
+      removed++;
+      freedBytes += st.size;
+    } catch {
+      /* ignore race */
+    }
+  }
+  return { removed, freedBytes, referenced: referenced.size, aborted: false };
+}
+
 export function createSyncServer(opts = {}) {
   const env = opts.env ?? process.env;
   const dataDir = resolve(opts.dataDir ?? env.SYNC_DATA_DIR ?? './sync-data');
@@ -459,10 +631,14 @@ export function createSyncServer(opts = {}) {
   const usersDir = join(dataDir, 'users');
   const blobsDir = join(dataDir, 'blobs');
   const allowRegister = env.ALLOW_REGISTER !== '0';
-  const inviteCode = (env.INVITE_CODE ?? '').trim();
+  let inviteCode = (env.INVITE_CODE ?? '').trim();
   const sharedProxyToken = (env.PROXY_TOKEN ?? '').trim();
   const maxPdfBytes = Math.max(1, Number(env.MAX_PDF_MB) || 150) * 1024 * 1024;
   const maxSyncBytes = Math.max(1, Number(env.MAX_SYNC_MB) || 64) * 1024 * 1024;
+  const rawQuotaMb = Number(env.MAX_USER_STORAGE_MB ?? 0);
+  const maxUserStorageBytes = Number.isFinite(rawQuotaMb) && rawQuotaMb > 0 ? Math.floor(rawQuotaMb * 1024 * 1024) : 0;
+  const authRateLimitEnabled = env.AUTH_RATE_LIMIT !== '0';
+  const authLimiter = createRateLimiter();
   const gcGraceMs = env.BLOB_GC_GRACE_MS !== undefined ? Math.max(0, Number(env.BLOB_GC_GRACE_MS)) : 600_000;
   const gcDelayMs = env.BLOB_GC_DELAY_MS !== undefined ? Math.max(0, Number(env.BLOB_GC_DELAY_MS)) : 2_000;
   const proxyHint = sharedProxyToken ? { proxy: { token: sharedProxyToken } } : {};
@@ -471,33 +647,61 @@ export function createSyncServer(opts = {}) {
   mkdirSync(blobsDir, { recursive: true });
 
   let gcTimer = null;
-  const runGcNow = () => {
-    const r = gcOrphanBlobs(dataDir, { graceMs: gcGraceMs });
-    if (r.removed > 0) {
-      console.log(`[sync-gc] removed ${r.removed} orphan file(s), freed ${(r.freedBytes / 1048576).toFixed(2)} MB`);
+  let gcRunning = false;
+  let serverClosed = false;
+  let refVersion = 0;
+  const runGcNow = async () => {
+    if (gcRunning || serverClosed) return null;
+    gcRunning = true;
+    try {
+      const r = await gcOrphanBlobsAsync(dataDir, {
+        graceMs: gcGraceMs,
+        getRefVersion: () => refVersion,
+      });
+      if (r.removed > 0) {
+        console.log(`[sync-gc] removed ${r.removed} orphan file(s), freed ${(r.freedBytes / 1048576).toFixed(2)} MB`);
+      }
+      if (r.aborted && !serverClosed) {
+        scheduleGc();
+      }
+      return r;
+    } finally {
+      gcRunning = false;
     }
-    return r;
+  };
+  const triggerGcSafe = () => {
+    runGcNow().catch((e) => {
+      console.warn('[sync-gc] failed:', e instanceof Error ? e.message : String(e));
+    });
   };
   const scheduleGc = () => {
-    if (gcTimer) return;
+    if (gcTimer || serverClosed) return;
     gcTimer = setTimeout(() => {
       gcTimer = null;
-      runGcNow();
+      triggerGcSafe();
     }, gcDelayMs);
     gcTimer.unref?.();
   };
-  const startupGc = setTimeout(runGcNow, 15_000);
+  const startupGc = setTimeout(() => triggerGcSafe(), 15_000);
   startupGc.unref?.();
-  const periodicGc = setInterval(runGcNow, 3_600_000);
+  const periodicGc = setInterval(() => triggerGcSafe(), 3_600_000);
   periodicGc.unref?.();
 
-  // Per-user async queue to serialize state merges cleanly
-  const locks = new Map();
-  const withUserLock = (username, fn) => {
-    const prev = locks.get(username) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    locks.set(username, next.finally(() => { if (locks.get(username) === next) locks.delete(username); }));
-    return next;
+  // Properly cleaned serial locks for both per-user state and global users.json
+  const withUserLock = createKeyedSerialLock();
+  const withUsersLock = (fn) => withUserLock('__users__', fn);
+  // Per-user in-flight upload byte reservations to enforce storage quotas under concurrency
+  const uploadReservations = new Map();
+  const getReserved = (username) => uploadReservations.get(username) ?? 0;
+  const addReserved = (username, bytes) => {
+    if (bytes <= 0) return;
+    uploadReservations.set(username, getReserved(username) + bytes);
+  };
+  const releaseReserved = (username, bytes) => {
+    if (bytes <= 0) return;
+    const next = Math.max(0, getReserved(username) - bytes);
+    if (next === 0) uploadReservations.delete(username);
+    else uploadReservations.set(username, next);
   };
 
   // Write-through in-memory caches validated by file inode + mtime + size so repeated
@@ -565,6 +769,7 @@ export function createSyncServer(opts = {}) {
   const saveState = (u, st) => {
     const file = userStateFile(u);
     atomicWriteJson(file, st);
+    refVersion++;
     const sig = fileSig(file);
     if (sig) {
       stateCache.delete(u);
@@ -577,6 +782,61 @@ export function createSyncServer(opts = {}) {
   };
   const blobPath = (hash) => join(blobsDir, hash);
 
+  function userOwnedHashes(st) {
+    const map = new Map();
+    for (const d of Object.values(st?.docs ?? {})) {
+      if (!d || !d.hasPdf || typeof d.hash !== 'string' || !HASH_RE.test(d.hash)) continue;
+      const declared = Math.max(0, Number(d.size) || 0);
+      const prev = map.get(d.hash) ?? 0;
+      if (!map.has(d.hash) || declared > prev) map.set(d.hash, declared);
+    }
+    return map;
+  }
+
+  function calcUserStorageBytes(st, extraHashes = null) {
+    const owned = userOwnedHashes(st);
+    const effective = new Map();
+    for (const [h, declared] of owned) {
+      const f = blobPath(h);
+      try {
+        effective.set(h, Math.max(statSync(f).size, declared));
+      } catch {
+        effective.set(h, declared);
+      }
+    }
+    if (extraHashes) {
+      for (const [h, size] of extraHashes) {
+        const nextSize = Math.max(0, Number(size) || 0);
+        const prev = effective.get(h) ?? 0;
+        if (!effective.has(h) || nextSize > prev) effective.set(h, nextSize);
+      }
+    }
+    let total = 0;
+    for (const s of effective.values()) total += s;
+    return total;
+  }
+
+  function clientIp(req) {
+    return req.socket?.remoteAddress || 'unknown';
+  }
+
+  function checkAuthRateLimit(kind, req, username = '') {
+    if (!authRateLimitEnabled) return null;
+    const ip = clientIp(req);
+    if (kind === 'register') {
+      const ipHit = authLimiter.check(`reg:ip:${ip}`, 10, 10 * 60_000);
+      if (!ipHit.allowed) return ipHit;
+      return null;
+    }
+    const ipHit = authLimiter.check(`login:ip:${ip}`, 20, 5 * 60_000);
+    if (!ipHit.allowed) return ipHit;
+    if (username) {
+      const userHit = authLimiter.check(`login:user:${username}`, 10, 5 * 60_000);
+      if (!userHit.allowed) return userHit;
+    }
+    return null;
+  }
+
   function authenticate(req) {
     const auth = req.headers.authorization ?? '';
     const m = /^Bearer\s+([a-f0-9]{64})$/i.exec(auth.trim());
@@ -587,11 +847,17 @@ export function createSyncServer(opts = {}) {
     return username ? { username, tokenHash } : null;
   }
 
-  function issueToken(users, user, device) {
+  function appendTokenImmutable(users, username, device) {
+    const user = users[username];
+    if (!user) return null;
     const raw = randomBytes(32).toString('hex');
     const now = Date.now();
-    user.tokens = [...(user.tokens ?? []), { tokenHash: sha256(raw), device: String(device ?? '').slice(0, 64), createdAt: now, lastSeen: now }].slice(-MAX_TOKENS_PER_USER);
-    saveUsers(users);
+    const nextTokens = [
+      ...(user.tokens ?? []),
+      { tokenHash: sha256(raw), device: String(device ?? '').slice(0, 64), createdAt: now, lastSeen: now },
+    ].slice(-MAX_TOKENS_PER_USER);
+    const nextUsers = { ...users, [username]: { ...user, tokens: nextTokens } };
+    saveUsers(nextUsers);
     return raw;
   }
 
@@ -608,30 +874,48 @@ export function createSyncServer(opts = {}) {
     try {
       // GET /api/health
       if (req.method === 'GET' && path === '/api/health') {
-        return sendJson(res, 200, { ok: true, allowRegister, inviteRequired: !!inviteCode });
+        return await sendJson(res, 200, { ok: true, allowRegister, inviteRequired: !!inviteCode });
       }
 
       // POST /api/auth/register
       if (req.method === 'POST' && path === '/api/auth/register') {
-        if (!allowRegister) return sendJson(res, 403, { error: '当前服务器已关闭新用户注册' });
+        if (!allowRegister) return await sendJson(res, 403, { error: '当前服务器已关闭新用户注册' });
+        const limited = checkAuthRateLimit('register', req);
+        if (limited) {
+          return await sendJson(
+            res,
+            429,
+            { error: '注册尝试过于频繁，请稍后再试' },
+            null,
+            { 'Retry-After': String(limited.retryAfterSec) },
+          );
+        }
         const body = await readJsonBody(req, 16 * 1024);
         const username = String(body.username ?? '').trim().toLowerCase();
         const password = String(body.password ?? '');
         if (!USERNAME_RE.test(username)) {
-          return sendJson(res, 400, { error: '用户名需为 3–32 位小写字母、数字或 ._-' });
+          return await sendJson(res, 400, { error: '用户名需为 3–32 位小写字母、数字或 ._-' });
         }
         if (password.length < 6 || password.length > 128) {
-          return sendJson(res, 400, { error: '密码长度需在 6–128 位之间' });
+          return await sendJson(res, 400, { error: '密码长度需在 6–128 位之间' });
         }
-        if (inviteCode && String(body.inviteCode ?? '').trim() !== inviteCode) {
-          return sendJson(res, 403, { error: '邀请码不正确' });
+        if (inviteCode && !timingSafeEqualStr(String(body.inviteCode ?? '').trim(), inviteCode)) {
+          return await sendJson(res, 403, { error: '邀请码不正确' });
         }
-        const users = loadUsers();
-        if (users[username]) return sendJson(res, 409, { error: '该用户名已被注册' });
-        const { salt, hash } = hashPassword(password);
-        users[username] = { username, salt, hash, createdAt: Date.now(), tokens: [] };
-        const token = issueToken(users, users[username], body.device);
-        return sendJson(res, 201, { username, token, ...proxyHint });
+        // Compute scrypt OUTSIDE the global users.json lock
+        const { salt, hash } = await hashPassword(password);
+        const created = await withUsersLock(() => {
+          const users = loadUsers();
+          if (users[username]) return null;
+          const nextUsers = {
+            ...users,
+            [username]: { username, salt, hash, createdAt: Date.now(), tokens: [] },
+          };
+          const token = appendTokenImmutable(nextUsers, username, body.device);
+          return token;
+        });
+        if (!created) return await sendJson(res, 409, { error: '该用户名已被注册' });
+        return await sendJson(res, 201, { username, token: created, ...proxyHint });
       }
 
       // POST /api/auth/login
@@ -639,34 +923,57 @@ export function createSyncServer(opts = {}) {
         const body = await readJsonBody(req, 16 * 1024);
         const username = String(body.username ?? '').trim().toLowerCase();
         const password = String(body.password ?? '');
-        const users = loadUsers();
-        const user = users[username];
-        if (!user || !verifyPassword(password, user.salt, user.hash)) {
-          return sendJson(res, 401, { error: '用户名或密码错误' });
+        const limited = checkAuthRateLimit('login', req, username);
+        if (limited) {
+          return await sendJson(
+            res,
+            429,
+            { error: '登录尝试过于频繁，请稍后再试' },
+            null,
+            { 'Retry-After': String(limited.retryAfterSec) },
+          );
         }
-        const token = issueToken(users, user, body.device);
-        return sendJson(res, 200, { username, token, ...proxyHint });
+        const snapUsers = loadUsers();
+        const snapUser = snapUsers[username];
+        if (!snapUser || !(await verifyPassword(password, snapUser.salt, snapUser.hash))) {
+          return await sendJson(res, 401, { error: '用户名或密码错误' });
+        }
+        const token = await withUsersLock(() => {
+          const users = loadUsers();
+          if (!users[username]) return null;
+          return appendTokenImmutable(users, username, body.device);
+        });
+        if (!token) return await sendJson(res, 401, { error: '用户名或密码错误' });
+        return await sendJson(res, 200, { username, token, ...proxyHint });
       }
 
       // Authenticated endpoints below
       const session = authenticate(req);
-      if (!session) return sendJson(res, 401, { error: '未登录或登录已失效，请重新登录' });
+      if (!session) return await sendJson(res, 401, { error: '未登录或登录已失效，请重新登录' });
 
       // POST /api/auth/logout
       if (req.method === 'POST' && path === '/api/auth/logout') {
-        const users = loadUsers();
-        const user = users[session.username];
-        if (user) {
-          user.tokens = (user.tokens ?? []).filter((t) => t.tokenHash !== session.tokenHash);
-          saveUsers(users);
-        }
-        return sendJson(res, 200, { ok: true });
+        await withUsersLock(() => {
+          const users = loadUsers();
+          const user = users[session.username];
+          if (user) {
+            const nextUsers = {
+              ...users,
+              [session.username]: {
+                ...user,
+                tokens: (user.tokens ?? []).filter((t) => t.tokenHash !== session.tokenHash),
+              },
+            };
+            saveUsers(nextUsers);
+          }
+        });
+        return await sendJson(res, 200, { ok: true });
       }
 
       // GET /api/auth/me
       if (req.method === 'GET' && path === '/api/auth/me') {
         const st = loadState(session.username);
-        return sendJson(res, 200, {
+        return await sendJson(res, 200, {
           username: session.username,
           revision: st.revision,
           updatedAt: st.updatedAt,
@@ -675,6 +982,10 @@ export function createSyncServer(opts = {}) {
             notes: Object.keys(st.notes).length,
             translations: Object.keys(st.translations).length,
           },
+          storage: {
+            usedBytes: calcUserStorageBytes(st),
+            quotaBytes: maxUserStorageBytes,
+          },
         });
       }
 
@@ -682,7 +993,7 @@ export function createSyncServer(opts = {}) {
       if (req.method === 'GET' && path === '/api/connector/collections') {
         const st = loadState(session.username);
         const collections = Object.values(st.collections ?? {}).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        return sendJson(res, 200, { username: session.username, collections });
+        return await sendJson(res, 200, { username: session.username, collections });
       }
 
       // POST /api/connector/save — save a paper (metadata + optional base64 PDF) directly from browser extension
@@ -694,20 +1005,16 @@ export function createSyncServer(opts = {}) {
         const collectionId = typeof body?.collectionId === 'string' && body.collectionId.trim() ? body.collectionId.trim() : null;
         const pdfBase64 = typeof body?.pdfBase64 === 'string' && body.pdfBase64.length > 0 ? body.pdfBase64 : null;
 
-        let pdfInfo = null;
+        let pdfBuf = null;
+        let pdfHash = '';
+        let safePdfName = '';
         if (pdfBase64) {
           const buf = Buffer.from(pdfBase64, 'base64');
-          if (buf.length > maxPdfBytes) return sendJson(res, 413, { error: 'PDF 文件超过单文件上限' });
+          if (buf.length > maxPdfBytes) return await sendJson(res, 413, { error: 'PDF 文件超过单文件上限' });
           if (buf.subarray(0, 5).toString('ascii') === '%PDF-') {
-            const hash = createHash('sha256').update(buf).digest('hex');
-            const targetFile = blobPath(hash);
-            if (!existsSync(targetFile)) {
-              const tmp = `${targetFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-              writeFileSync(tmp, buf);
-              renameSync(tmp, targetFile);
-            }
-            const safeName = String(body?.pdfFileName ?? '').trim() || `${title.slice(0, 60).replace(/[\\/:*?"<>|]/g, '_')}.pdf`;
-            pdfInfo = { hash, size: buf.length, fileName: safeName };
+            pdfBuf = buf;
+            pdfHash = createHash('sha256').update(buf).digest('hex');
+            safePdfName = String(body?.pdfFileName ?? '').trim() || `${title.slice(0, 60).replace(/[\\/:*?"<>|]/g, '_')}.pdf`;
           }
         }
 
@@ -718,6 +1025,28 @@ export function createSyncServer(opts = {}) {
 
         const saved = await withUserLock(session.username, () => {
           const cur = ensureRevs(loadState(session.username));
+          if (pdfBuf && maxUserStorageBytes > 0) {
+            const extra = new Map([[pdfHash, pdfBuf.length]]);
+            const projected = calcUserStorageBytes(cur, extra) + getReserved(session.username);
+            if (projected > maxUserStorageBytes) {
+              return { quotaExceeded: true };
+            }
+          }
+          let pdfInfo = null;
+          if (pdfBuf) {
+            const targetFile = blobPath(pdfHash);
+            if (!existsSync(targetFile)) {
+              const tmp = `${targetFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+              try {
+                writeFileSync(tmp, pdfBuf);
+                renameSync(tmp, targetFile);
+              } catch (e) {
+                try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+                throw e;
+              }
+            }
+            pdfInfo = { hash: pdfHash, size: pdfBuf.length, fileName: safePdfName };
+          }
           const st = {
             ...cur,
             docs: { ...(cur.docs ?? {}) },
@@ -801,7 +1130,10 @@ export function createSyncServer(opts = {}) {
           saveState(session.username, st);
           return { ok: true, docId: doc.id, title: doc.title, duplicate, hasPdf: doc.hasPdf, revision: st.revision };
         });
-        return sendJson(res, 200, saved, req);
+        if (saved?.quotaExceeded) {
+          return await sendJson(res, 413, { error: '已超出当前账号存储配额上限', code: 'QUOTA_EXCEEDED' });
+        }
+        return await sendJson(res, 200, saved, req);
       }
 
       // POST /api/sync/merge
@@ -813,6 +1145,13 @@ export function createSyncServer(opts = {}) {
           const prevDocCount = Object.keys(cur.docs ?? {}).length;
           const hadRevs = !!(cur.revs && typeof cur.revsInitRev === 'number');
           const { state: merged, changed } = mergeStates(cur, payload);
+          if (changed && maxUserStorageBytes > 0) {
+            const curBytes = calcUserStorageBytes(cur);
+            const mergedBytes = calcUserStorageBytes(merged);
+            if (mergedBytes > curBytes && mergedBytes + getReserved(session.username) > maxUserStorageBytes) {
+              return { quotaExceeded: true };
+            }
+          }
           if (changed) {
             saveState(session.username, merged);
             if (Object.keys(merged.docs ?? {}).length < prevDocCount || Object.keys(payload?.deleted?.docs ?? {}).length > 0) {
@@ -848,7 +1187,10 @@ export function createSyncServer(opts = {}) {
             ...proxyHint,
           };
         });
-        return sendJson(res, 200, result, req);
+        if (result?.quotaExceeded) {
+          return await sendJson(res, 413, { error: '已超出当前账号存储配额上限', code: 'QUOTA_EXCEEDED' });
+        }
+        return await sendJson(res, 200, result, req);
       }
 
       // Blob endpoints: /api/blobs/:sha256
@@ -858,69 +1200,156 @@ export function createSyncServer(opts = {}) {
         const file = blobPath(hash);
 
         if (req.method === 'HEAD') {
-          res.writeHead(existsSync(file) ? 200 : 404, corsHeaders());
+          const owned = userOwnedHashes(loadState(session.username)).has(hash);
+          res.writeHead(owned && existsSync(file) ? 200 : 404, corsHeaders());
           res.end();
           return;
         }
 
         if (req.method === 'PUT') {
-          const declared = Number(req.headers['content-length'] ?? 0);
-          if (declared > maxPdfBytes) return sendJson(res, 413, { error: 'PDF 文件超过单文件上限' });
-          if (existsSync(file)) {
-            // Drain stream cleanly
+          const declared = Math.max(0, Number(req.headers['content-length'] ?? 0) || 0);
+          if (declared > maxPdfBytes) return await sendJson(res, 413, { error: 'PDF 文件超过单文件上限' });
+
+          const ownerState = loadState(session.username);
+          const ownedMap = userOwnedHashes(ownerState);
+          if (!ownedMap.has(hash)) {
             req.resume();
-            return sendJson(res, 200, { ok: true, existed: true });
+            return await sendJson(res, 403, { error: '无权上传未关联到当前账号文献的文件' });
           }
-          const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-          const ws = createWriteStream(tmp);
-          const hasher = createHash('sha256');
-          let size = 0;
-          let headBytes = Buffer.alloc(0);
-          try {
-            for await (const chunk of req) {
-              size += chunk.length;
-              if (size > maxPdfBytes) {
-                const err = new Error('PDF 文件超过单文件上限');
-                err.status = 413;
-                throw err;
+
+          let reserved = 0;
+          if (maxUserStorageBytes > 0) {
+            const check = await withUserLock(session.username, () => {
+              const st = loadState(session.username);
+              const existingSize = existsSync(file) ? statSync(file).size : 0;
+              if (existingSize > 0) return { ok: true };
+              const declaredHere = userOwnedHashes(st).get(hash) ?? 0;
+              const delta = Math.max(0, declared - declaredHere);
+              const projected = calcUserStorageBytes(st) + delta + getReserved(session.username);
+              if (projected > maxUserStorageBytes) return { ok: false };
+              if (delta > 0) {
+                addReserved(session.username, delta);
+                reserved = delta;
               }
-              if (headBytes.length < 5) headBytes = Buffer.concat([headBytes, chunk]).subarray(0, 5);
-              hasher.update(chunk);
-              if (!ws.write(chunk)) await new Promise((r) => ws.once('drain', r));
-            }
-            await new Promise((resolveDone, rejectDone) => {
-              ws.on('error', rejectDone);
-              ws.end(resolveDone);
+              return { ok: true };
             });
-            if (headBytes.toString('ascii') !== '%PDF-') {
-              unlinkSync(tmp);
-              return sendJson(res, 400, { error: '上传文件不是有效的 PDF' });
+            if (!check.ok) {
+              req.resume();
+              return await sendJson(res, 413, { error: '已超出当前账号存储配额上限', code: 'QUOTA_EXCEEDED' });
             }
-            const actual = hasher.digest('hex');
-            if (actual !== hash) {
-              unlinkSync(tmp);
-              return sendJson(res, 400, { error: 'PDF 校验哈希不匹配' });
+          }
+
+          try {
+            if (existsSync(file)) {
+              req.resume();
+              return await sendJson(res, 200, { ok: true, existed: true });
             }
-            renameSync(tmp, file);
-            return sendJson(res, 201, { ok: true, size });
-          } catch (e) {
-            ws.destroy();
-            if (existsSync(tmp)) unlinkSync(tmp);
-            throw e;
+            const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+            const ws = createWriteStream(tmp);
+            let streamErr = null;
+            ws.on('error', (err) => {
+              streamErr = err;
+            });
+            const hasher = createHash('sha256');
+            let size = 0;
+            let headBytes = Buffer.alloc(0);
+            const cleanupTmp = () => {
+              ws.destroy();
+              try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+            };
+            try {
+              for await (const chunk of req) {
+                if (streamErr) throw streamErr;
+                size += chunk.length;
+                if (size > maxPdfBytes) {
+                  const err = new Error('PDF 文件超过单文件上限');
+                  err.status = 413;
+                  throw err;
+                }
+                if (headBytes.length < 5) headBytes = Buffer.concat([headBytes, chunk]).subarray(0, 5);
+                hasher.update(chunk);
+                if (!ws.write(chunk)) {
+                  await new Promise((resolveDrain, rejectDrain) => {
+                    const onDrain = () => {
+                      ws.off('error', onError);
+                      ws.off('close', onClose);
+                      resolveDrain();
+                    };
+                    const onError = (err) => {
+                      ws.off('drain', onDrain);
+                      ws.off('close', onClose);
+                      rejectDrain(err);
+                    };
+                    const onClose = () => {
+                      ws.off('drain', onDrain);
+                      ws.off('error', onError);
+                      rejectDrain(streamErr || new Error('写入流意外关闭'));
+                    };
+                    ws.once('drain', onDrain);
+                    ws.once('error', onError);
+                    ws.once('close', onClose);
+                  });
+                }
+              }
+              if (streamErr) throw streamErr;
+              await new Promise((resolveDone, rejectDone) => {
+                ws.once('error', rejectDone);
+                ws.end(() => {
+                  ws.off('error', rejectDone);
+                  if (streamErr) rejectDone(streamErr);
+                  else resolveDone();
+                });
+              });
+              if (headBytes.toString('ascii') !== '%PDF-') {
+                cleanupTmp();
+                return await sendJson(res, 400, { error: '上传文件不是有效的 PDF' });
+              }
+              const actual = hasher.digest('hex');
+              if (actual !== hash) {
+                cleanupTmp();
+                return await sendJson(res, 400, { error: 'PDF 校验哈希不匹配' });
+              }
+              if (maxUserStorageBytes > 0) {
+                const finalCheck = await withUserLock(session.username, () => {
+                  if (existsSync(file)) return true;
+                  const st = loadState(session.username);
+                  const declaredHere = userOwnedHashes(st).get(hash) ?? 0;
+                  const delta = Math.max(0, size - declaredHere);
+                  const otherReserved = Math.max(0, getReserved(session.username) - reserved);
+                  if (calcUserStorageBytes(st) + delta + otherReserved > maxUserStorageBytes) {
+                    return false;
+                  }
+                  renameSync(tmp, file);
+                  return true;
+                });
+                if (!finalCheck) {
+                  cleanupTmp();
+                  return await sendJson(res, 413, { error: '已超出当前账号存储配额上限', code: 'QUOTA_EXCEEDED' });
+                }
+                if (existsSync(tmp)) cleanupTmp();
+              } else {
+                renameSync(tmp, file);
+              }
+              return await sendJson(res, 201, { ok: true, size });
+            } catch (e) {
+              cleanupTmp();
+              throw e;
+            }
+          } finally {
+            releaseReserved(session.username, reserved);
           }
         }
 
         if (req.method === 'GET') {
-          // Enforce per-user ownership: user must have a doc referencing this hash
+          // Enforce per-user ownership: user must have an active doc referencing this hash
           const st = loadState(session.username);
-          const owns = Object.values(st.docs).some((d) => d?.hash === hash);
-          if (!owns) return sendJson(res, 403, { error: '无权访问该文件' });
-          if (!existsSync(file)) return sendJson(res, 404, { error: '文件尚未上传到云端' });
-          const stat = statSync(file);
+          if (!userOwnedHashes(st).has(hash)) return await sendJson(res, 403, { error: '无权访问该文件' });
+          if (!existsSync(file)) return await sendJson(res, 404, { error: '文件尚未上传到云端' });
+          const fileStat = await stat(file);
           res.writeHead(200, {
             ...corsHeaders(),
             'Content-Type': 'application/pdf',
-            'Content-Length': String(stat.size),
+            'Content-Length': String(fileStat.size),
             'Cache-Control': 'private, max-age=31536000, immutable',
           });
           createReadStream(file).pipe(res);
@@ -928,13 +1357,17 @@ export function createSyncServer(opts = {}) {
         }
       }
 
-      sendJson(res, 404, { error: 'Not found' });
+      await sendJson(res, 404, { error: 'Not found' });
     } catch (e) {
       const status = e?.status ?? 500;
-      if (!res.headersSent) sendJson(res, status, { error: e instanceof Error ? e.message : String(e) });
+      if (!res.headersSent) await sendJson(res, status, { error: e instanceof Error ? e.message : String(e) });
     }
   });
+  server.setInviteCode = (next) => {
+    inviteCode = String(next ?? '').trim();
+  };
   server.on('close', () => {
+    serverClosed = true;
     if (gcTimer) clearTimeout(gcTimer);
     clearTimeout(startupGc);
     clearInterval(periodicGc);

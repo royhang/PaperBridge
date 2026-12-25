@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { createSyncServer, gcOrphanBlobs } from './server.mjs';
+import { createSyncServer, gcOrphanBlobs, gcOrphanBlobsAsync } from './server.mjs';
 
 async function start(env = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pb-sync-test-'));
@@ -280,7 +280,124 @@ test('orphan PDF blob GC preserves shared blobs and deletes unreferenced blobs a
       headers: { Authorization: `Bearer ${regB.token}` },
     });
     assert.equal(headGone.status, 404);
+    assert.equal(existsSync(join(srv.dir, 'blobs', hash)), false);
     assert.equal(typeof gcOrphanBlobs, 'function');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('auth rate limiting, cross-user blob HEAD/PUT isolation, equal-ts delete-wins, and per-user quota', async () => {
+  const srv = await start({ MAX_USER_STORAGE_MB: '0.001' }); // ~1048 bytes quota
+  try {
+    // 1. Concurrent registrations succeed without losing users under users.json lock
+    const regs = await Promise.all(
+      ['qalpha', 'qbeta', 'qgamma'].map((username) =>
+        fetch(`${srv.base}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password: 'password123' }),
+        }).then((r) => r.json()),
+      ),
+    );
+    const [alpha, beta] = regs;
+    assert.ok(alpha.token && beta.token && regs[2].token);
+
+    // 2. PUT unreferenced blob rejected with 403; cross-user HEAD returns 404 (no existence oracle)
+    const smallPdf = Buffer.from(`%PDF-1.4\n${'x'.repeat(200)}\n%%EOF`);
+    const smallHash = createHash('sha256').update(smallPdf).digest('hex');
+
+    const unauthPut = await fetch(`${srv.base}/api/blobs/${smallHash}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/pdf' },
+      body: smallPdf,
+    });
+    assert.equal(unauthPut.status, 403);
+
+    // Alpha registers doc then uploads within quota
+    await fetch(`${srv.base}/api/sync/merge`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        docs: { d1: { id: 'd1', title: 'Small', hasPdf: true, hash: smallHash, size: smallPdf.length, addedAt: 100, updatedAt: 100 } },
+        deleted: {},
+      }),
+    });
+    const okPut = await fetch(`${srv.base}/api/blobs/${smallHash}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/pdf' },
+      body: smallPdf,
+    });
+    assert.equal(okPut.status, 201);
+
+    // Beta HEAD on alpha's blob returns 404 (isolated)
+    const betaHead = await fetch(`${srv.base}/api/blobs/${smallHash}`, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${beta.token}` },
+    });
+    assert.equal(betaHead.status, 404);
+
+    // /api/auth/me exposes storage usage & quota
+    const me = await (await fetch(`${srv.base}/api/auth/me`, { headers: { Authorization: `Bearer ${alpha.token}` } })).json();
+    assert.equal(me.storage.usedBytes, smallPdf.length);
+    assert.ok(me.storage.quotaBytes > 0);
+
+    // 3. Oversized PDF rejected by per-user quota on connector/save and merge
+    const bigPdf = Buffer.from(`%PDF-1.4\n${'y'.repeat(1200)}\n%%EOF`);
+    const bigHash = createHash('sha256').update(bigPdf).digest('hex');
+
+    const connQuota = await fetch(`${srv.base}/api/connector/save`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ meta: { title: 'Too Big' }, pdfBase64: bigPdf.toString('base64') }),
+    });
+    assert.equal(connQuota.status, 413);
+    assert.equal((await connQuota.json()).code, 'QUOTA_EXCEEDED');
+
+    const mergeQuota = await fetch(`${srv.base}/api/sync/merge`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        docs: { d2: { id: 'd2', title: 'Big', hasPdf: true, hash: bigHash, size: bigPdf.length, addedAt: 150, updatedAt: 150 } },
+        deleted: {},
+      }),
+    });
+    assert.equal(mergeQuota.status, 413);
+    assert.equal((await mergeQuota.json()).code, 'QUOTA_EXCEEDED');
+
+    // 4. Equal-timestamp tombstone deterministically beats resurrection
+    await fetch(`${srv.base}/api/sync/merge`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ docs: {}, deleted: { docs: { d1: 100 } } }),
+    });
+    const afterDel = await (
+      await fetch(`${srv.base}/api/sync/merge`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${alpha.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          docs: { d1: { id: 'd1', title: 'Small', hasPdf: true, hash: smallHash, size: smallPdf.length, addedAt: 100, updatedAt: 100 } },
+          deleted: {},
+        }),
+      })
+    ).json();
+    assert.equal(afterDel.state.docs.d1, undefined);
+
+    // 5. Login rate limit triggers 429 + Retry-After after 10 attempts for same username
+    let got429 = false;
+    for (let i = 0; i < 12; i++) {
+      const r = await fetch(`${srv.base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'qalpha', password: 'wrong-password' }),
+      });
+      if (r.status === 429) {
+        assert.ok(Number(r.headers.get('retry-after')) >= 1);
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true);
   } finally {
     await srv.close();
   }
@@ -415,6 +532,63 @@ test('LWW uses updatedAt for notes/glossary and preserves concurrent comment con
     const conflictKey = Object.keys(m3.state.notes).find((k) => k.startsWith('n1-conflict-'));
     assert.ok(conflictKey, 'conflict copy note should be created');
     assert.match(m3.state.notes[conflictKey].comment, /Device B offline comment/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('merge enforces quota on existing-hash size growth and async GC aborts on refVersion change', async () => {
+  const srv = await start({ MAX_USER_STORAGE_MB: '0.001' }); // ~1048 bytes quota
+  try {
+    const reg = await (
+      await fetch(`${srv.base}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'qgrowth', password: 'password123' }),
+      })
+    ).json();
+    const pdf = Buffer.from(`%PDF-1.4\n${'a'.repeat(280)}\n%%EOF`);
+    const h = createHash('sha256').update(pdf).digest('hex');
+    const okMerge = await fetch(`${srv.base}/api/sync/merge`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        docs: { d1: { id: 'd1', title: 'Small', hasPdf: true, hash: h, size: pdf.length, addedAt: 10, updatedAt: 10 } },
+        deleted: {},
+      }),
+    });
+    assert.equal(okMerge.status, 200);
+    const putOk = await fetch(`${srv.base}/api/blobs/${h}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/pdf' },
+      body: pdf,
+    });
+    assert.equal(putOk.status, 201);
+
+    // Growing declared size of existing on-disk hash beyond quota must return 413 QUOTA_EXCEEDED
+    const growMerge = await fetch(`${srv.base}/api/sync/merge`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        docs: { d1: { id: 'd1', title: 'Grown', hasPdf: true, hash: h, size: 2048, addedAt: 10, updatedAt: 20 } },
+        deleted: {},
+      }),
+    });
+    assert.equal(growMerge.status, 413);
+    assert.equal((await growMerge.json()).code, 'QUOTA_EXCEEDED');
+
+    // GC must abort and leave orphan file untouched when refVersion changes before deletion
+    const orphanHash = 'c'.repeat(64);
+    const orphanFile = join(srv.dir, 'blobs', orphanHash);
+    writeFileSync(orphanFile, '%PDF-1.4\n%%EOF');
+    let ver = 0;
+    const gcRes = await gcOrphanBlobsAsync(srv.dir, {
+      graceMs: 0,
+      getRefVersion: () => ver++,
+    });
+    assert.equal(gcRes.aborted, true);
+    assert.equal(gcRes.removed, 0);
+    assert.equal(existsSync(orphanFile), true);
   } finally {
     await srv.close();
   }

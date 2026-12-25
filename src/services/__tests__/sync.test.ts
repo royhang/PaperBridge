@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { db, type DocRecord } from '../../db/db';
+import { db, sha256Hex, type DocRecord } from '../../db/db';
 import { useSettings } from '../../store/settings';
 import { emptyDirty, emptyTombstones, normalizeDirty, useSync } from '../../store/sync';
 import { accountKey, clearLocalWorkspace, decryptPayload, deriveKeyB64, encryptPayload, ensurePdfBlobDownloaded, initAutoSync, loginAccount, logoutAccount, retryPendingUploads, selectPrefetchCandidates, syncNow, triggerPdfPrefetch, UnsyncedLogoutError } from '../sync';
@@ -11,7 +11,7 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     vi.restoreAllMocks();
     await clearLocalWorkspace();
     useSync.getState().clearAuth();
-    useSync.getState().set({ serverUrl: 'https://sync.example.com' });
+    useSync.getState().set({ serverUrl: 'https://sync.example.com', pdfPrefetchMode: 'ondemand' });
   });
 
   it('round-trips AES-256-GCM settings encryption with PBKDF2 derived key and rejects wrong password', async () => {
@@ -219,6 +219,7 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
       pdfPrefetchMode: 'ondemand',
     });
     const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]); // %PDF-1.4
+    const realHash = await sha256Hex(pdfBytes.buffer);
     const fetchedUrls: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
@@ -246,7 +247,7 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
                   addedAt: now,
                   lastOpenedAt: now,
                   lastPage: 0,
-                  hash: 'a'.repeat(64),
+                  hash: realHash,
                   meta: { title: 'Synced Paper', authors: [], type: 'article' },
                   metaSource: 'manual',
                   tags: [],
@@ -292,9 +293,10 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
 
   it('preempts active background blob prefetch immediately when user opens a paper in the foreground', async () => {
     const now = Date.now();
-    const bgHash = 'b'.repeat(64);
-    const fgHash = 'f'.repeat(64);
     const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
+    const bgBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52, 10, 98, 103]);
+    const bgHash = await sha256Hex(bgBytes.buffer);
+    const fgHash = await sha256Hex(pdfBytes.buffer);
     useSync.getState().set({
       serverUrl: 'https://sync.example.com',
       username: 'bob',
@@ -363,7 +365,7 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
             });
           });
         }
-        return Promise.resolve(new Response(pdfBytes, { status: 200 }));
+        return Promise.resolve(new Response(bgBytes, { status: 200 }));
       }
       if (url.endsWith(fgHash)) {
         return Promise.resolve(new Response(pdfBytes, { status: 200 }));
@@ -600,5 +602,89 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     await logoutAccount();
     expect(await db.docs.count()).toBe(0);
     expect(useSync.getState().token).toBe('');
+  });
+
+  it('does not loop syncNow when pendingUploads or unsendable dirtySettings exist', async () => {
+    const now = Date.now();
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'alice',
+      lastAccountKey: accountKey('https://sync.example.com', 'alice'),
+      token: 'tok-alice',
+      syncSettings: false,
+      dirtySettings: true,
+      dirtySettingsSeq: 5,
+      lastRevision: 2,
+      pendingUploads: {
+        ['a'.repeat(64)]: {
+          hash: 'a'.repeat(64),
+          docId: 'd-missing',
+          title: 'Stuck PDF',
+          size: 100,
+          status: 'failed',
+          attempts: 3,
+          addedAt: now,
+          nextRetryAt: Number.MAX_SAFE_INTEGER,
+        },
+      },
+    });
+
+    let mergeCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/api/sync/merge')) {
+        mergeCalls++;
+        return new Response(
+          JSON.stringify({ mode: 'unchanged', revision: 2, updatedAt: now, missingBlobs: [] }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    await syncNow();
+    await new Promise((r) => setTimeout(r, 450));
+    expect(mergeCalls).toBe(1);
+  });
+
+  it('rejects downloaded payloads failing PDF header or SHA-256 hash verification', async () => {
+    const now = Date.now();
+    const expectedHash = 'f'.repeat(64);
+    await db.docs.add({
+      id: 'd-verify',
+      title: 'Verify Me',
+      fileName: 'verify.pdf',
+      size: 20,
+      pageCount: 1,
+      addedAt: now,
+      lastOpenedAt: 0,
+      lastPage: 0,
+      hash: expectedHash,
+      meta: { title: 'Verify Me', authors: [], type: 'article' },
+      metaSource: 'manual',
+      tags: [],
+      collectionIds: [],
+      starred: false,
+      status: 'unread',
+      hasPdf: true,
+      updatedAt: now,
+    });
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'alice',
+      lastAccountKey: accountKey('https://sync.example.com', 'alice'),
+      token: 'tok-alice',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<html>not a pdf</html>', { status: 200 }),
+    );
+    expect(await ensurePdfBlobDownloaded('d-verify')).toBe(false);
+    expect(await db.blobs.get('d-verify')).toBeUndefined();
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('%PDF-1.4\n%wrong-hash\n%%EOF', { status: 200 }),
+    );
+    expect(await ensurePdfBlobDownloaded('d-verify')).toBe(false);
+    expect(await db.blobs.get('d-verify')).toBeUndefined();
   });
 });

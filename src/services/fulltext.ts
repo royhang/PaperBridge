@@ -14,10 +14,12 @@ import type { Paragraph } from '../pdf/types';
 import { PLACEHOLDER_RULE, withRetry } from '../pdfout/common';
 import { RETRYABLE_ISSUE_SET, summarizeDiagnostics } from '../pdfout/diagnostics';
 import type { PageDiag, PageItem, PagePlan } from '../pdfout/translatePdf';
+import { ProviderError } from '../providers/types';
 import { getSettings } from '../store/settings';
 import { useReader, type PageState, type ParaState } from '../store/reader';
 import { patchReaderSnapshot, registerFullTextActiveChecker, registerFullTextEvictor } from '../store/tabs';
 import {
+  NoProviderError,
   describeError,
   getCachedTranslations,
   getCachedTranslationsDetailed,
@@ -59,6 +61,21 @@ interface Session {
   pageStates: Record<number, PageState>;
   pageDiags: Record<number, PageDiag>;
   paraStates: Record<string, ParaState>;
+  /** MRU-ordered list of page indices whose rendered `bytes` are currently resident in memory */
+  renderedLru: number[];
+}
+
+export const MAX_RESIDENT_RENDERED_PAGES = 24;
+export const MAX_RESIDENT_RENDERED_BYTES = 24 * 1024 * 1024;
+
+/** Classify whether a translation error should abort the entire full-text run. */
+export function isFatalFullTextError(err: unknown): boolean {
+  if (err instanceof NoProviderError) return true;
+  if (err instanceof ProviderError) {
+    if (err.status === 401 || err.status === 403) return true;
+    if (err.status === 404 && /model|endpoint|deployment|not found/i.test(err.message)) return true;
+  }
+  return false;
 }
 
 const sessions = new Map<string, Session>();
@@ -131,6 +148,7 @@ function resetSessionState(sess: Session, ver: number) {
   sess.pageStates = {};
   sess.pageDiags = {};
   sess.paraStates = {};
+  sess.renderedLru = [];
 }
 
 function getSession(docIdOverride?: string | null): Session | null {
@@ -183,6 +201,9 @@ function getSession(docIdOverride?: string | null): Session | null {
     pageStates: { ...st.pageStates },
     pageDiags: { ...st.pageDiags },
     paraStates: { ...st.paraStates },
+    renderedLru: Object.entries(st.pageStates)
+      .filter(([, v]) => v?.status === 'done' && !!v.bytes)
+      .map(([k]) => Number(k)),
   };
   sessions.set(docId, created);
   return created;
@@ -250,10 +271,70 @@ function isSessionShown(sess: Session): boolean {
   return s.docId === sess.docId && s.pdf === sess.pdf;
 }
 
+function bumpRenderedLru(sess: Session, pi: number) {
+  const idx = sess.renderedLru.indexOf(pi);
+  if (idx !== -1) sess.renderedLru.splice(idx, 1);
+  sess.renderedLru.push(pi);
+}
+
+function evictRenderedBytesIfNeeded(sess: Session) {
+  if (sess.renderedLru.length === 0) return;
+  const shown = isSessionShown(sess);
+  const curPage = shown ? useReader.getState().currentPage : -1;
+  let totalBytes = 0;
+  for (const pi of sess.renderedLru) {
+    totalBytes += sess.pageStates[pi]?.bytes?.byteLength ?? 0;
+  }
+  if (sess.renderedLru.length <= MAX_RESIDENT_RENDERED_PAGES && totalBytes <= MAX_RESIDENT_RENDERED_BYTES) {
+    return;
+  }
+  let evictedAny = false;
+  for (let i = 0; i < sess.renderedLru.length; ) {
+    if (sess.renderedLru.length <= MAX_RESIDENT_RENDERED_PAGES && totalBytes <= MAX_RESIDENT_RENDERED_BYTES) {
+      break;
+    }
+    const candidate = sess.renderedLru[i];
+    if (shown && Math.abs(candidate - curPage) <= 2) {
+      i++;
+      continue;
+    }
+    const state = sess.pageStates[candidate];
+    const freed = state?.bytes?.byteLength ?? 0;
+    sess.renderedLru.splice(i, 1);
+    if (state?.status === 'done' && state.bytes) {
+      const bare: PageState = { status: 'done' };
+      sess.pageStates = { ...sess.pageStates, [candidate]: bare };
+      if (shown) useReader.getState().setPageState(candidate, bare);
+      totalBytes -= freed;
+      evictedAny = true;
+    }
+  }
+  if (evictedAny) {
+    patchReaderSnapshot(sess.docId, { pageStates: sess.pageStates });
+  }
+}
+
 function publishPageState(sess: Session, pi: number, state: PageState) {
   sess.pageStates = { ...sess.pageStates, [pi]: state };
   if (isSessionShown(sess)) useReader.getState().setPageState(pi, state);
+  if (state.status === 'done' && state.bytes) {
+    bumpRenderedLru(sess, pi);
+    evictRenderedBytesIfNeeded(sess);
+  } else {
+    const idx = sess.renderedLru.indexOf(pi);
+    if (idx !== -1) sess.renderedLru.splice(idx, 1);
+  }
   patchReaderSnapshot(sess.docId, { pageStates: sess.pageStates });
+}
+
+/** Mark a rendered translated page as recently viewed for memory LRU tracking. */
+export function touchRenderedPage(pageIndex: number) {
+  const docId = useReader.getState().docId;
+  const sess = docId ? sessions.get(docId) : undefined;
+  if (!sess) return;
+  if (sess.pageStates[pageIndex]?.status === 'done' && sess.pageStates[pageIndex].bytes) {
+    bumpRenderedLru(sess, pageIndex);
+  }
 }
 
 function publishPageDiag(sess: Session, pi: number, diag: PageDiag) {
@@ -365,7 +446,13 @@ async function showParagraphs(
 }
 
 /** Render the translated page once every paragraph of it has a translation. */
-function maybeRenderPage(sess: Session, plan: PagePlan, current: () => boolean, force = false) {
+function maybeRenderPage(
+  sess: Session,
+  plan: PagePlan,
+  current: () => boolean,
+  force = false,
+  opts?: { skipRepair?: boolean },
+) {
   const pi = plan.pageIndex;
   if (!plan.items.length && !plan.incoming) {
     if (!sess.pageStates[pi]) publishPageState(sess, pi, { status: 'skipped' });
@@ -377,7 +464,8 @@ function maybeRenderPage(sess: Session, plan: PagePlan, current: () => boolean, 
   }
   const raw = rawFor(sess, plan);
   if (raw.some((t) => !t)) return;
-  if (!force && (sess.rendering.has(pi) || sess.pageStates[pi]?.status === 'done')) return;
+  if (!force && (sess.rendering.has(pi) || (sess.pageStates[pi]?.status === 'done' && !!sess.pageStates[pi].bytes))) return;
+  if (force && opts?.skipRepair && sess.rendering.has(pi)) return;
   const gen = (sess.gen.get(pi) ?? 0) + 1;
   sess.gen.set(pi, gen);
   const latest = () => current() && sess.gen.get(pi) === gen;
@@ -391,10 +479,13 @@ function maybeRenderPage(sess: Session, plan: PagePlan, current: () => boolean, 
         return;
       }
       // re-translate (once, uncached) blocks whose translation broke placeholders / lost numbers
-      const retried = await mod.repairTranslations(plan, raw, sessOpts(sess, sess.abort.signal));
-      if (!latest()) return;
-      if (retried.length && current()) {
-        publishParaStates(sess, await showParagraphs(sess, retried.map((k) => ({ item: plan.items[k], t: raw[k] }))));
+      // Skip during LRU re-render so scrolling back NEVER triggers paid API calls.
+      if (!opts?.skipRepair) {
+        const retried = await mod.repairTranslations(plan, raw, sessOpts(sess, sess.abort.signal));
+        if (!latest()) return;
+        if (retried.length && current()) {
+          publishParaStates(sess, await showParagraphs(sess, retried.map((k) => ({ item: plan.items[k], t: raw[k] }))));
+        }
       }
       // the continuation of the previous page's last sentence: drawn once that page is translated
       // (until then it stays in the original; the page is redrawn when the text arrives)
@@ -474,6 +565,36 @@ async function hydrateSessionPageFromCache(sess: Session, pageIndex: number, cur
   }
   if (current()) maybeRenderPage(sess, plan, current);
   return paras;
+}
+
+/** Rebuild an LRU-evicted translated page strictly from local cache/session data (zero API calls). */
+export async function ensureTranslatedPageRendered(pageIndex: number): Promise<void> {
+  const sess = getSession();
+  if (!sess) return;
+  const st = sess.pageStates[pageIndex];
+  if (st?.status !== 'done' || st.bytes || sess.rendering.has(pageIndex)) return;
+  const current = captureSessionEpoch(sess);
+  const plan = await getPlan(sess, pageIndex);
+  if (!current()) return;
+  const raw = rawFor(sess, plan);
+  const missing = plan.items.map((item, k) => ({ item, k })).filter((e) => !raw[e.k]);
+  if (missing.length) {
+    const cached = await getCachedTranslationsDetailed(
+      missing.map((m) => m.item.text),
+      sessOpts(sess),
+    );
+    if (!current()) return;
+    missing.forEach((m, j) => {
+      if (cached[j]?.result) raw[m.k] = cached[j].result;
+    });
+  }
+  if (!current()) return;
+  if (raw.every(Boolean)) {
+    maybeRenderPage(sess, plan, current, true, { skipRepair: true });
+  } else {
+    // Fallback if cache entries were deleted externally
+    await hydrateSessionPageFromCache(sess, pageIndex, current);
+  }
 }
 
 /** Load whatever is cached for a page (no API calls) and render it if complete. */
@@ -558,6 +679,8 @@ export async function runFullText(range?: { from: number; to: number }) {
   const ctrl = new AbortController();
   sess.runController = ctrl;
   sess.paused = false;
+  let fatalErrorMsg = '';
+  if (isSessionShown(sess)) useReader.getState().setFullTextError('');
   wakeSessionPaused(sess);
   const ver = r.transVersion;
   const runAlive = () => sess.runController === ctrl && !ctrl.signal.aborted && isSessionAlive(sess, ver);
@@ -661,8 +784,14 @@ export async function runFullText(range?: { from: number; to: number }) {
         for (const plan of new Set(batch.map((x) => x.plan))) {
           if (inRange(plan)) publishPageState(sess, plan.pageIndex, { status: 'error', msg });
         }
-        // Stop early on auth/config errors — every other request would fail too.
-        if (/401|403|404|尚未配置|Key/.test(msg)) ctrl.abort();
+        // Stop early on verified auth / config errors — never abort the whole run on arbitrary text matching "Key".
+        if (isFatalFullTextError(e)) {
+          if (!fatalErrorMsg) {
+            fatalErrorMsg = `全文翻译已停止：${msg}`;
+            if (isSessionShown(sess)) useReader.getState().setFullTextError(fatalErrorMsg);
+          }
+          ctrl.abort();
+        }
       }
     }
   };
@@ -671,11 +800,11 @@ export async function runFullText(range?: { from: number; to: number }) {
   try {
     await Promise.all(tasks);
   } catch (e) {
-    // e.g. page extraction / IndexedDB failure: stop the workers and surface it.
+    // e.g. page extraction / IndexedDB failure: stop the workers and surface it non-blockingly.
     ctrl.abort();
     await Promise.allSettled(tasks);
     console.error('full-text translation failed', e);
-    if (isSessionShown(sess)) alert(`全文翻译中断：${describeError(e)}`);
+    if (isSessionShown(sess)) useReader.getState().setFullTextError(`全文翻译中断：${describeError(e)}`);
   } finally {
     if (sess.runController === ctrl) {
       sess.runController = null;

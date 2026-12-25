@@ -41,14 +41,36 @@ export function createOpenAIProvider(cfg: ProviderConfig, ctx: ProviderContext):
       await ensureOk(res);
       if (!res.body) throw new ProviderError('OpenAI returned no response stream', res.status);
 
-      for await (const { data } of parseSSE(res.body, signal)) {
-        if (data.trim() === '[DONE]') return;
-        const chunk = JSON.parse(data);
-        if (chunk.error) {
-          throw new ProviderError(chunk.error.message ?? 'OpenAI stream error', res.status, data.slice(0, 2000));
+      for await (const { event, data } of parseSSE(res.body, signal)) {
+        const trimmed = data.trim();
+        if (event === 'error') {
+          let errMsg = trimmed.slice(0, 2000) || 'OpenAI stream error';
+          try {
+            const parsed = JSON.parse(trimmed) as { error?: { message?: string } };
+            if (parsed?.error?.message) errMsg = parsed.error.message;
+          } catch {
+            /* keep raw event error text */
+          }
+          throw new ProviderError(errMsg, res.status, trimmed.slice(0, 2000));
         }
-        const content = chunk.choices?.[0]?.delta?.content;
-        if (typeof content === 'string' && content) yield content;
+        if (!trimmed || trimmed === '[DONE]') {
+          if (trimmed === '[DONE]') return;
+          continue;
+        }
+        if (/^(?:ping|keep-?alive|heartbeat)$/i.test(trimmed)) continue;
+        let chunk: { error?: { message?: string }; choices?: Array<{ delta?: { content?: unknown } }> };
+        try {
+          chunk = JSON.parse(trimmed);
+        } catch {
+          throw new ProviderError('OpenAI returned invalid stream data', res.status, trimmed.slice(0, 2000));
+        }
+        if (chunk?.error) {
+          throw new ProviderError(chunk.error.message ?? 'OpenAI stream error', res.status, trimmed.slice(0, 2000));
+        }
+        const content = chunk?.choices?.[0]?.delta?.content;
+        if (typeof content === 'string' && content) {
+          yield content;
+        }
       }
     },
   };

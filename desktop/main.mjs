@@ -14,6 +14,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { BrowserWindow, Menu, app, ipcMain, net, protocol, screen, shell } from 'electron';
 import { createLanController } from './lan-server.mjs';
+import { createProxyServer } from './proxy/server.mjs';
 import { createSyncServer } from './sync/server.mjs';
 import {
   MAX_BODY_BYTES,
@@ -382,7 +383,16 @@ app.whenReady().then(async () => {
     webDir: WEB,
     dataDir: join(app.getPath('userData'), 'lan-sync-data'),
     configFile: join(app.getPath('userData'), 'lan-share.json'),
-    createProxyHandler: createElectronProxyHandler,
+    // Reuse the DNS-pinned, private-IP-blocking Node proxy for LAN clients so
+    // same-Wi-Fi devices cannot SSRF to loopback/private host services.
+    createProxyHandler: (token) => {
+      const proxySrv = createProxyServer({
+        env: { PROXY_TOKEN: token, ALLOWED_HOSTS: '*', ALLOW_ANY_GET: '1', ALLOW_PRIVATE: '0' },
+      });
+      const handler = (req, res) => proxySrv.emit('request', req, res);
+      handler.close = () => proxySrv.close();
+      return handler;
+    },
     createSyncServer,
   });
   await lan.startIfEnabled();

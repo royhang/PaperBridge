@@ -75,68 +75,123 @@ export interface RestoreResult {
   translations: number;
 }
 
+const MAX_BACKUP_ENTRIES = 10_000;
+const MAX_BACKUP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_SINGLE_ENTRY_BYTES = 250 * 1024 * 1024;
+
 /** Merge a backup into the current library. Existing records (same id / same PDF) are kept. */
 export async function importLibrary(file: Blob, onProgress?: (msg: string) => void): Promise<RestoreResult> {
-  const files = new Map<string, Uint8Array[]>();
+  const pdfBlobs = new Map<string, Blob>();
+  let manifestChunks: Uint8Array<ArrayBuffer>[] | null = null;
+  let entryCount = 0;
+  let totalUncompressed = 0;
+  let unzipError: unknown = null;
+
   const unzip = new Unzip((entry) => {
-    const chunks: Uint8Array[] = [];
-    files.set(entry.name, chunks);
-    entry.ondata = (err, data) => {
-      if (err) throw err;
-      chunks.push(data);
+    entryCount++;
+    if (entryCount > MAX_BACKUP_ENTRIES) {
+      unzipError = new Error('备份文件条目数量超出安全上限');
+      return;
+    }
+    const isManifest = entry.name === 'manifest.json';
+    const isPdf = entry.name.startsWith('pdf/') && entry.name.endsWith('.pdf');
+    if (!isManifest && !isPdf) {
+      return;
+    }
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let entryBytes = 0;
+    entry.ondata = (err, data, final) => {
+      if (err) {
+        unzipError = err;
+        return;
+      }
+      if (data.byteLength > 0) {
+        entryBytes += data.byteLength;
+        totalUncompressed += data.byteLength;
+        if (entryBytes > MAX_SINGLE_ENTRY_BYTES || totalUncompressed > MAX_BACKUP_TOTAL_BYTES) {
+          unzipError = new Error('备份解压体积超出安全上限');
+          return;
+        }
+        const safeChunk: Uint8Array<ArrayBuffer> =
+          data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+            ? (data as Uint8Array<ArrayBuffer>)
+            : data.slice();
+        chunks.push(safeChunk);
+      }
+      if (final) {
+        if (isManifest) {
+          manifestChunks = chunks;
+        } else if (isPdf) {
+          pdfBlobs.set(entry.name, new Blob(chunks, { type: 'application/pdf' }));
+        }
+      }
     };
     entry.start();
   });
   unzip.register(UnzipInflate);
   const reader = file.stream().getReader();
   let read = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) {
-      unzip.push(new Uint8Array(0), true);
-      break;
+  try {
+    for (;;) {
+      if (unzipError) throw unzipError;
+      const { value, done } = await reader.read();
+      if (done) {
+        unzip.push(new Uint8Array(0), true);
+        break;
+      }
+      read += value.length;
+      onProgress?.(`读取备份 ${(read / 1048576).toFixed(1)} MB`);
+      unzip.push(value);
+      if (unzipError) throw unzipError;
     }
-    read += value.length;
-    onProgress?.(`读取备份 ${(read / 1048576).toFixed(1)} MB`);
-    unzip.push(value);
+  } finally {
+    reader.releaseLock();
   }
-  const join = (chunks: Uint8Array[]) => {
-    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-    let o = 0;
-    for (const c of chunks) {
-      out.set(c, o);
-      o += c.length;
-    }
-    return out;
-  };
-  const mf = files.get('manifest.json');
-  if (!mf) throw new Error('不是有效的 PaperBridge 备份文件（缺少 manifest.json）');
-  const manifest = JSON.parse(strFromU8(join(mf))) as Manifest;
-  if (manifest.app !== 'paperbridge') throw new Error('不是 PaperBridge 备份文件');
+  if (unzipError) throw unzipError;
+
+  if (!manifestChunks) throw new Error('不是有效的 PaperBridge 备份文件（缺少 manifest.json）');
+  const mfChunks: Uint8Array<ArrayBuffer>[] = manifestChunks;
+  const mfLen = mfChunks.reduce((n, c) => n + c.byteLength, 0);
+  const mfBytes = new Uint8Array(mfLen);
+  let off = 0;
+  for (const c of mfChunks) {
+    mfBytes.set(c, off);
+    off += c.byteLength;
+  }
+  manifestChunks = null;
+
+  const manifest = JSON.parse(strFromU8(mfBytes)) as Manifest;
+  if (!manifest || manifest.app !== 'paperbridge' || !Array.isArray(manifest.docs)) {
+    throw new Error('不是 PaperBridge 备份文件');
+  }
 
   const result: RestoreResult = { docs: 0, skippedDocs: 0, notes: 0, translations: 0 };
   const idMap = new Map<string, string>(); // backup docId → local docId (for duplicates by hash)
   for (const d of manifest.docs) {
     onProgress?.(`导入文献 ${result.docs + result.skippedDocs + 1}/${manifest.docs.length}`);
+    const pdfKey = `pdf/${d.id}.pdf`;
     const byId = await db.docs.get(d.id);
     const byHash = d.hash ? await db.docs.where('hash').equals(d.hash).first() : undefined;
     const existing = byId ?? byHash;
     if (existing) {
+      pdfBlobs.delete(pdfKey);
       idMap.set(d.id, existing.id);
       result.skippedDocs++;
       continue;
     }
-    const pdf = files.get(`pdf/${d.id}.pdf`);
+    const pdfBlob = pdfBlobs.get(pdfKey);
+    pdfBlobs.delete(pdfKey);
     await db.transaction('rw', db.docs, db.blobs, async () => {
-      await db.docs.add({ ...d, hasPdf: !!pdf && d.hasPdf });
-      if (pdf) await db.blobs.put({ id: d.id, blob: new Blob([join(pdf)], { type: 'application/pdf' }) });
+      await db.docs.add({ ...d, hasPdf: !!pdfBlob && d.hasPdf });
+      if (pdfBlob) await db.blobs.put({ id: d.id, blob: pdfBlob });
     });
     idMap.set(d.id, d.id);
     result.docs++;
   }
+  pdfBlobs.clear();
   const mapDoc = (id: string) => idMap.get(id) ?? id;
-  for (const c of manifest.collections) if (!(await db.collections.get(c.id))) await db.collections.add(c);
-  for (const n of manifest.notes) {
+  for (const c of manifest.collections ?? []) if (!(await db.collections.get(c.id))) await db.collections.add(c);
+  for (const n of manifest.notes ?? []) {
     if (await db.notes.get(n.id)) continue;
     await db.notes.add({ ...n, docId: mapDoc(n.docId) });
     result.notes++;
@@ -144,13 +199,13 @@ export async function importLibrary(file: Blob, onProgress?: (msg: string) => vo
   for (const s of manifest.inks ?? []) {
     if (!(await db.inks.get(s.id))) await db.inks.add({ ...s, docId: mapDoc(s.docId) });
   }
-  for (const g of manifest.glossary) {
+  for (const g of manifest.glossary ?? []) {
     if (!(await db.glossary.get(g.id))) await db.glossary.add({ ...g, scope: g.scope === 'global' ? 'global' : mapDoc(g.scope) });
   }
-  for (const c of manifest.chats) if (!(await db.chats.get(c.id))) await db.chats.add({ ...c, docId: mapDoc(c.docId) });
+  for (const c of manifest.chats ?? []) if (!(await db.chats.get(c.id))) await db.chats.add({ ...c, docId: mapDoc(c.docId) });
   const newTr = [];
-  for (const t of manifest.translations) if (!(await db.translations.get(t.key))) newTr.push({ ...t, docId: t.docId && mapDoc(t.docId) });
-  await db.translations.bulkPut(newTr);
+  for (const t of manifest.translations ?? []) if (!(await db.translations.get(t.key))) newTr.push({ ...t, docId: t.docId && mapDoc(t.docId) });
+  if (newTr.length) await db.translations.bulkPut(newTr);
   result.translations = newTr.length;
   return result;
 }

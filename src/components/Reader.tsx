@@ -10,6 +10,7 @@ import { usePdfExport } from '../store/pdfExport';
 import { resolveInitialViewMode, useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { getReaderSnapshot, getWarmPdf, saveReaderSnapshot, setWarmPdf, useTabs } from '../store/tabs';
+import { openSettings } from '../lib/nav';
 import { Icon } from './Icon';
 import { OutlineSidebar } from './OutlineSidebar';
 import { PdfSearchBar } from './PdfSearchBar';
@@ -21,6 +22,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
   const [loadMsg, setLoadMsg] = useState('');
   const pdf = useReader((s) => (s.docId === docId ? s.pdf : null));
   const title = useReader((s) => (s.docId === docId ? s.title : ''));
+  const fullTextError = useReader((s) => (s.docId === docId ? s.fullTextError : ''));
   const pendingPage = useTabs((s) => (s.pendingPage?.docId === docId ? s.pendingPage : null));
 
   // Warm the CJK font cache only after the foreground PDF is loaded,
@@ -208,6 +210,28 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       <Toolbar active={active} />
       <InkToolbar docId={docId} />
       <CropBanner />
+      {fullTextError && (
+        <div
+          className="error-box"
+          role="alert"
+          style={{ margin: '6px 12px 0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+        >
+          <span style={{ flex: 1, minWidth: 0 }}>{fullTextError}</span>
+          {/尚未配置|401|403|Key|模型|端点|认证|权限/i.test(fullTextError) && (
+            <button className="btn sm primary" onClick={() => openSettings('providers')}>
+              去设置
+            </button>
+          )}
+          <button
+            className="icon-btn sm-ico"
+            aria-label="关闭提示"
+            title="关闭提示"
+            onClick={() => useReader.getState().setFullTextError('')}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
       <div className="reader-body">
         <OutlineSidebar />
         <PdfSearchBar />

@@ -40,13 +40,32 @@ export function createGeminiProvider(cfg: ProviderConfig, ctx: ProviderContext):
       await ensureOk(res);
       if (!res.body) throw new ProviderError('Gemini returned no response stream', res.status);
 
-      for await (const { data } of parseSSE(res.body, signal)) {
-        const chunk = JSON.parse(data);
-        if (chunk.error) {
-          throw new ProviderError(chunk.error.message ?? 'Gemini stream error', res.status, data.slice(0, 2000));
+      for await (const { event, data } of parseSSE(res.body, signal)) {
+        const trimmed = data.trim();
+        if (event === 'error') {
+          let errMsg = trimmed.slice(0, 2000) || 'Gemini stream error';
+          try {
+            const parsed = JSON.parse(trimmed) as { error?: { message?: string } };
+            if (parsed?.error?.message) errMsg = parsed.error.message;
+          } catch {
+            /* keep raw event error text */
+          }
+          throw new ProviderError(errMsg, res.status, trimmed.slice(0, 2000));
         }
-        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
-          if (typeof part.text === 'string' && part.text) yield part.text;
+        if (!trimmed || /^(?:ping|keep-?alive|heartbeat)$/i.test(trimmed)) continue;
+        let chunk: { error?: { message?: string }; candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }> };
+        try {
+          chunk = JSON.parse(trimmed);
+        } catch {
+          throw new ProviderError('Gemini returned invalid stream data', res.status, trimmed.slice(0, 2000));
+        }
+        if (chunk?.error) {
+          throw new ProviderError(chunk.error.message ?? 'Gemini stream error', res.status, trimmed.slice(0, 2000));
+        }
+        for (const part of chunk?.candidates?.[0]?.content?.parts ?? []) {
+          if (typeof part.text === 'string' && part.text) {
+            yield part.text;
+          }
         }
       }
     },

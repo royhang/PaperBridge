@@ -17,6 +17,7 @@ export interface LanShareStatus {
   localUrl: string;
   urls: LanAddress[];
   primaryUrl: string;
+  inviteCode?: string;
   dataDir: string;
   error: string;
 }
@@ -33,7 +34,7 @@ export interface DesktopBridge {
   /** Built-in LAN share server for iPadOS / Android reading & sync on the same Wi-Fi (desktop only) */
   lanShare?: {
     getStatus: () => Promise<LanShareStatus>;
-    configure: (opts: { enabled?: boolean; port?: number }) => Promise<LanShareStatus>;
+    configure: (opts: { enabled?: boolean; port?: number; resetInviteCode?: boolean }) => Promise<LanShareStatus>;
   };
   /** Native file save to Downloads (used by Android APK where blob: <a download> is unsupported) */
   saveFile?: (filename: string, data: Uint8Array, mimeType: string) => boolean;

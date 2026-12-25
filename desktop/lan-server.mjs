@@ -1,7 +1,7 @@
 // Built-in LAN Share Server for PaperBridge Desktop (Electron).
 // Serves the built Web SPA + Multi-Device Sync API (/api/*) + authenticated CORS Proxy (/proxy)
 // on 0.0.0.0:<port> so iPads / phones on the same Wi-Fi can read & sync without Docker or a cloud server.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -68,13 +68,14 @@ export function detectLanAddresses() {
   });
 }
 
-export function createLanHttpServer({ webDir, dataDir, proxyToken, proxyHandler, createSyncServer }) {
+export function createLanHttpServer({ webDir, dataDir, proxyToken, inviteCode, proxyHandler, createSyncServer }) {
   const rootWeb = resolve(webDir);
   mkdirSync(dataDir, { recursive: true });
   const syncServer = createSyncServer({
     dataDir,
     env: {
       ALLOW_REGISTER: '1',
+      ...(inviteCode ? { INVITE_CODE: inviteCode } : {}),
       PROXY_TOKEN: proxyToken,
       MAX_PDF_MB: '200',
       MAX_SYNC_MB: '64',
@@ -153,7 +154,7 @@ export function createLanHttpServer({ webDir, dataDir, proxyToken, proxyHandler,
     res.end(req.method === 'HEAD' ? undefined : body);
   }
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
     if (pathname.startsWith('/api/')) {
       syncServer.emit('request', req, res);
@@ -170,6 +171,30 @@ export function createLanHttpServer({ webDir, dataDir, proxyToken, proxyHandler,
       }
     });
   });
+  server.setInviteCode = (code) => {
+    syncServer.setInviteCode?.(code);
+  };
+  server.on('close', () => {
+    try {
+      syncServer.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      proxyHandler?.close?.();
+    } catch {
+      /* ignore */
+    }
+  });
+  return server;
+}
+
+function generateInviteCode(exclude) {
+  let code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  while (exclude && code === exclude) {
+    code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  }
+  return code;
 }
 
 function normalizePort(raw) {
@@ -187,12 +212,18 @@ export function createLanController({ webDir, dataDir, configFile, createProxyHa
           enabled: Boolean(parsed.enabled),
           port: normalizePort(parsed.port ?? 8787),
           proxyToken: typeof parsed.proxyToken === 'string' && parsed.proxyToken.length >= 16 ? parsed.proxyToken : randomBytes(24).toString('hex'),
+          inviteCode: typeof parsed.inviteCode === 'string' && /^\d{6}$/.test(parsed.inviteCode) ? parsed.inviteCode : generateInviteCode(),
         };
       }
     } catch {
       /* ignore corrupt config */
     }
-    return { enabled: false, port: 8787, proxyToken: randomBytes(24).toString('hex') };
+    return {
+      enabled: false,
+      port: 8787,
+      proxyToken: randomBytes(24).toString('hex'),
+      inviteCode: generateInviteCode(),
+    };
   }
 
   function saveConfig(cfg) {
@@ -216,15 +247,26 @@ export function createLanController({ webDir, dataDir, configFile, createProxyHa
     if (!server) return;
     const s = server;
     server = null;
-    for (const sock of sockets) {
-      try {
-        sock.destroy();
-      } catch {
-        /* ignore */
-      }
-    }
-    sockets.clear();
-    await new Promise((r) => s.close(() => r()));
+    await new Promise((resolveStop) => {
+      const timer = setTimeout(() => {
+        for (const sock of sockets) {
+          try {
+            sock.destroy();
+          } catch {
+            /* ignore */
+          }
+        }
+        sockets.clear();
+        resolveStop();
+      }, 200);
+      timer.unref?.();
+      s.close(() => {
+        clearTimeout(timer);
+        sockets.clear();
+        resolveStop();
+      });
+      s.closeIdleConnections?.();
+    });
   }
 
   async function startServer(port) {
@@ -235,6 +277,7 @@ export function createLanController({ webDir, dataDir, configFile, createProxyHa
       webDir,
       dataDir,
       proxyToken: config.proxyToken,
+      inviteCode: config.inviteCode,
       proxyHandler,
       createSyncServer,
     });
@@ -280,6 +323,7 @@ export function createLanController({ webDir, dataDir, configFile, createProxyHa
       localUrl: `http://127.0.0.1:${port}`,
       urls,
       primaryUrl: urls[0]?.url ?? `http://127.0.0.1:${port}`,
+      inviteCode: config.inviteCode,
       dataDir,
       error: lastError,
     };
@@ -288,10 +332,15 @@ export function createLanController({ webDir, dataDir, configFile, createProxyHa
   async function configure(opts = {}) {
     const nextEnabled = opts.enabled !== undefined ? Boolean(opts.enabled) : config.enabled;
     const nextPort = opts.port !== undefined ? normalizePort(opts.port) : config.port;
-    config = { ...config, enabled: nextEnabled, port: nextPort };
+    const nextInviteCode = opts.resetInviteCode ? generateInviteCode(config.inviteCode) : config.inviteCode;
+    config = { ...config, enabled: nextEnabled, port: nextPort, inviteCode: nextInviteCode };
     saveConfig(config);
     if (nextEnabled) {
-      await startServer(nextPort);
+      if (server && server.listening && nextPort === activePort) {
+        server.setInviteCode?.(nextInviteCode);
+      } else {
+        await startServer(nextPort);
+      }
     } else {
       lastError = '';
       await stopServer();

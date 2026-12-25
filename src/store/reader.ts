@@ -89,6 +89,7 @@ interface ReaderStore {
   paraStates: Record<string, ParaState>;
   fullTextRunning: boolean;
   fullTextPaused: boolean;
+  fullTextError: string;
   /** Live per-document background/foreground translation job states (`docId -> status`). */
   fullTextJobs: Record<string, 'running' | 'paused'>;
   setDocFullTextStatus: (docId: string, status: 'running' | 'paused' | null) => void;
@@ -167,6 +168,7 @@ interface ReaderStore {
   setParaStates: (m: Record<string, ParaState>) => void;
   setFullTextRunning: (b: boolean) => void;
   setFullTextPaused: (b: boolean) => void;
+  setFullTextError: (msg: string) => void;
   setPageState: (page: number, s: PageState) => void;
   setPageDiag: (page: number, diag: PageDiag) => void;
   setViewMode: (m: ViewMode) => void;
@@ -193,6 +195,7 @@ export const useReader = create<ReaderStore>()((set) => ({
   paraStates: {},
   fullTextRunning: false,
   fullTextPaused: false,
+  fullTextError: '',
   fullTextJobs: {},
   transVersion: 0,
   resetTranslations: () =>
@@ -203,6 +206,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       fullTextJobs: {},
       fullTextRunning: false,
       fullTextPaused: false,
+      fullTextError: '',
       transVersion: s.transVersion + 1,
     })),
   bumpTransVersion: () => set((s) => ({ transVersion: s.transVersion + 1 })),
@@ -326,6 +330,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         focusParagraph: null,
         fullTextRunning: !!s.fullTextJobs[docId],
         fullTextPaused: s.fullTextJobs[docId] === 'paused',
+        fullTextError: '',
         outlineOpen: false,
         searchOpen: false,
         searchQuery: '',
@@ -350,6 +355,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       pageDiags: {},
       fullTextRunning: false,
       fullTextPaused: false,
+      fullTextError: '',
       sideResizing: false,
       outlineOpen: false,
       searchOpen: false,
@@ -409,6 +415,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       }
       return { fullTextPaused, fullTextJobs: next };
     }),
+  setFullTextError: (fullTextError) => set({ fullTextError }),
   setPageState: (page, st) => set((s) => ({ pageStates: { ...s.pageStates, [page]: st } })),
   setPageDiag: (page, diag) => set((s) => ({ pageDiags: { ...s.pageDiags, [page]: diag } })),
   setViewMode: (viewMode) =>

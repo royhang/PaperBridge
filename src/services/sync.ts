@@ -1,6 +1,6 @@
 import { db, type ChatRecord, type Collection, type DocRecord, type GlossaryEntry, type InkStroke, type NoteRecord, type TranslationRecord } from '../db/db';
 import { desktop } from '../lib/desktop';
-import { hasWebCryptoSubtle } from '../lib/sha256';
+import { hasWebCryptoSubtle, sha256HexAsync } from '../lib/sha256';
 import { useLibrary } from '../store/library';
 import { useReader } from '../store/reader';
 import { normalizeChatSystem, useSettings, type Settings } from '../store/settings';
@@ -217,6 +217,9 @@ export async function clearLocalWorkspace(): Promise<void> {
   downloadListeners.clear();
   wakeBgWaiters();
   rerunQueued = false;
+  rerunFull = false;
+  inFlight = null;
+  blobInFlight = null;
   inflightDownloads.clear();
 
   useTabs.getState().closeAll();
@@ -228,8 +231,7 @@ export async function clearLocalWorkspace(): Promise<void> {
   lib.clearFilters();
   lib.setQuery('');
 
-  suppressHooks = true;
-  try {
+  await withHooksSuppressed(async () => {
     await db.transaction(
       'rw',
       [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations, db.paragraphs, db.doctext],
@@ -255,9 +257,7 @@ export async function clearLocalWorkspace(): Promise<void> {
       tagColors: {},
       ...(!desktop() ? { proxyToken: '' } : {}),
     });
-  } finally {
-    suppressHooks = false;
-  }
+  });
 }
 
 export interface PendingSyncSummary {
@@ -277,7 +277,11 @@ export class UnsyncedLogoutError extends Error {
   }
 }
 
-function countDirtyMetaEntries(s = useSync.getState()): number {
+function canSendSettings(s = useSync.getState()): boolean {
+  return Boolean(s.syncSettings && s.encKeyB64);
+}
+
+function countSyncableDirtyMeta(s = useSync.getState()): number {
   const dirtyKeys = new Set<string>();
   for (const [table, map] of Object.entries(s.dirty ?? {})) {
     for (const id of Object.keys(map ?? {})) dirtyKeys.add(`${table}:${id}`);
@@ -286,12 +290,13 @@ function countDirtyMetaEntries(s = useSync.getState()): number {
   for (const [table, map] of Object.entries(s.dirtyTombstones ?? {})) {
     for (const id of Object.keys(map ?? {})) delKeys.add(`${table}:${id}`);
   }
-  return dirtyKeys.size + delKeys.size + (s.dirtySettings || s.dirtySettingsSeq > 0 ? 1 : 0);
+  const hasSendableSettings = canSendSettings(s) && (s.dirtySettings || s.dirtySettingsSeq > 0);
+  return dirtyKeys.size + delKeys.size + (hasSendableSettings ? 1 : 0);
 }
 
 export async function getPendingSyncSummary(): Promise<PendingSyncSummary> {
   const s = useSync.getState();
-  const dirtyMetaCount = countDirtyMetaEntries(s);
+  const dirtyMetaCount = countSyncableDirtyMeta(s);
   const docs = await db.docs.toArray();
   const byHash = new Map<string, DocRecord>();
   for (const d of docs) {
@@ -313,12 +318,6 @@ export async function getPendingSyncSummary(): Promise<PendingSyncSummary> {
     failedUploads,
     hasUnsynced: dirtyMetaCount > 0 || uploads.length > 0,
   };
-}
-
-function hasPendingLocalChanges(): boolean {
-  const s = useSync.getState();
-  if (countDirtyMetaEntries(s) > 0) return true;
-  return Object.keys(s.pendingUploads ?? {}).length > 0;
 }
 
 export async function registerAccount(
@@ -411,9 +410,9 @@ export async function flushPendingSync(opts?: { timeoutMs?: number }): Promise<P
     return Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), rem))]);
   };
 
-  if (countDirtyMetaEntries() > 0) {
+  if (countSyncableDirtyMeta() > 0) {
     await withDeadline(syncNow());
-    if (countDirtyMetaEntries() > 0 && Date.now() < deadline) {
+    if (countSyncableDirtyMeta() > 0 && Date.now() < deadline) {
       await withDeadline(syncNow());
     }
   }
@@ -498,6 +497,17 @@ function cloneTombstones(t: TombstoneMap): TombstoneMap {
   };
 }
 
+function mergeTombstoneMaps(base: TombstoneMap, extra: TombstoneMap): TombstoneMap {
+  const out = cloneTombstones(base);
+  for (const table of Object.keys(out) as TombstoneTable[]) {
+    for (const [id, ts] of Object.entries(extra[table] ?? {})) {
+      const n = Number(ts) || 0;
+      if (n > (out[table][id] ?? 0)) out[table][id] = n;
+    }
+  }
+  return out;
+}
+
 async function loadDeltaRecords<T>(ids: string[], loader: (keys: string[]) => Promise<(T | undefined)[]>): Promise<T[]> {
   if (!ids.length) return [];
   const rows = await loader(ids);
@@ -526,10 +536,27 @@ function pickSyncedSettings(s: Settings): SyncedSettings {
 
 const RECENT_PREFETCH_LIMIT = 5;
 
+const MAX_HASH_VERIFY_BYTES = 50 * 1024 * 1024;
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+
 let inFlight: Promise<boolean> | null = null;
 let rerunQueued = false;
-let suppressHooks = false;
+let rerunFull = false;
+let suppressHookDepth = 0;
 let syncSessionEpoch = 0;
+
+function isHooksSuppressed(): boolean {
+  return suppressHookDepth > 0;
+}
+
+async function withHooksSuppressed<T>(fn: () => Promise<T> | T): Promise<T> {
+  suppressHookDepth++;
+  try {
+    return await fn();
+  } finally {
+    suppressHookDepth = Math.max(0, suppressHookDepth - 1);
+  }
+}
 let blobInFlight: Promise<void> | null = null;
 let foregroundDownloads = 0;
 let bgDownloadAbort: AbortController | null = null;
@@ -615,6 +642,7 @@ export async function ensurePdfBlobDownloaded(docId: string, opts: PdfDownloadOp
 
         const total = Number(dlRes.headers.get('content-length') ?? 0) || 0;
         let blob: Blob;
+        let headBytes: number[] = [];
         if (dlRes.body?.getReader) {
           const reader = dlRes.body.getReader();
           const chunks: Uint8Array<ArrayBuffer>[] = [];
@@ -629,9 +657,16 @@ export async function ensurePdfBlobDownloaded(docId: string, opts: PdfDownloadOp
               const { done, value } = await reader.read();
               if (done) break;
               if (value) {
-                const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
-                copy.set(value);
-                chunks.push(copy);
+                if (headBytes.length < 5) {
+                  for (let i = 0; i < value.byteLength && headBytes.length < 5; i++) {
+                    headBytes.push(value[i]);
+                  }
+                }
+                const safeChunk: Uint8Array<ArrayBuffer> =
+                  value.buffer instanceof ArrayBuffer && value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+                    ? (value as Uint8Array<ArrayBuffer>)
+                    : value.slice();
+                chunks.push(safeChunk);
                 loaded += value.byteLength;
                 const now = Date.now();
                 if (now - lastEmit >= 80) {
@@ -649,16 +684,26 @@ export async function ensurePdfBlobDownloaded(docId: string, opts: PdfDownloadOp
         } else {
           const buf = await dlRes.arrayBuffer();
           if (epoch !== syncSessionEpoch || opts.signal?.aborted) return false;
+          const view = new Uint8Array(buf);
+          headBytes = Array.from(view.subarray(0, 5));
           notifyDownloadProgress(docId, buf.byteLength, total || buf.byteLength);
           blob = new Blob([buf], { type: 'application/pdf' });
         }
 
-        suppressHooks = true;
-        try {
-          await db.blobs.put({ id: doc.id, blob });
-        } finally {
-          suppressHooks = false;
+        if (headBytes.length < 5 || !PDF_MAGIC.every((b, idx) => headBytes[idx] === b)) {
+          console.warn('downloaded PDF failed magic header check', docId);
+          return false;
         }
+        if (doc.hash && /^[0-9a-f]{64}$/.test(doc.hash) && blob.size <= MAX_HASH_VERIFY_BYTES) {
+          const actualHash = await sha256HexAsync(await blob.arrayBuffer());
+          if (actualHash !== doc.hash) {
+            console.warn('downloaded PDF hash mismatch', docId);
+            return false;
+          }
+        }
+        if (epoch !== syncSessionEpoch || opts.signal?.aborted) return false;
+
+        await withHooksSuppressed(() => db.blobs.put({ id: doc.id, blob }));
         return true;
       } catch (e) {
         if (!(!isForeground && opts.signal?.aborted)) {
@@ -716,7 +761,13 @@ async function enqueueLocalMissingUploads(missingHashes: string[]) {
   if (toEnqueue.length) useSync.getState().enqueueUploads(toEnqueue);
 }
 
-async function uploadBlobWithRetry(serverBase: string, token: string, hash: string, blob: Blob, signalEpoch: number): Promise<{ ok: true } | { ok: false; error: string }> {
+async function uploadBlobWithRetry(
+  serverBase: string,
+  token: string,
+  hash: string,
+  blob: Blob,
+  signalEpoch: number,
+): Promise<{ ok: true } | { ok: false; error: string; permanent?: boolean }> {
   const backoffMs = [1500, 3500];
   for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
     if (!useSync.getState().token || signalEpoch !== syncSessionEpoch) {
@@ -739,7 +790,7 @@ async function uploadBlobWithRetry(serverBase: string, token: string, hash: stri
       }
       // Permanent client/auth/quota errors shouldn't immediately burn retries.
       if (upRes.status >= 400 && upRes.status < 500 && upRes.status !== 408 && upRes.status !== 429) {
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, permanent: true };
       }
       if (attempt === backoffMs.length) return { ok: false, error: msg };
     } catch (e) {
@@ -762,7 +813,8 @@ function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: bool
     if (!st0.serverUrl || !st0.token) return;
     const epoch = syncSessionEpoch;
 
-    blobInFlight = (async () => {
+    let myBlobJob!: Promise<void>;
+    myBlobJob = (async () => {
       try {
         const serverBase = normalizeServerUrl(useSync.getState().serverUrl);
         const token = useSync.getState().token;
@@ -804,12 +856,14 @@ function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: bool
           } else {
             const latest = useSync.getState().pendingUploads[item.hash];
             const attempts = (latest?.attempts ?? item.attempts) + 1;
-            const retryDelay = Math.min(60_000, 5_000 * 2 ** Math.min(4, attempts - 1));
+            const retryDelay = res.permanent
+              ? Number.MAX_SAFE_INTEGER
+              : Date.now() + Math.min(60_000, 5_000 * 2 ** Math.min(4, attempts - 1));
             useSync.getState().updateUpload(item.hash, {
               status: 'failed',
               attempts,
               lastError: res.error,
-              nextRetryAt: Date.now() + retryDelay,
+              nextRetryAt: retryDelay,
             });
             console.warn('blob upload failed', item.hash, res.error);
           }
@@ -857,20 +911,24 @@ function syncBlobsInBackground(missingUploads: string[], opts: { forceAll?: bool
           if (!ok && ac.signal.aborted && epoch === syncSessionEpoch) i--;
         }
       } finally {
-        if (bgPrefetchTimer) {
-          clearTimeout(bgPrefetchTimer);
-          bgPrefetchTimer = null;
-        }
-        bgDownloadAbort = null;
-        bgDownloadDocId = null;
-        if (epoch === syncSessionEpoch) useSync.getState().set({ blobProgress: '' });
-        blobInFlight = null;
-        const stillQueued = Object.values(useSync.getState().pendingUploads ?? {}).some((u) => u.status === 'queued');
-        if (stillQueued && useSync.getState().token && epoch === syncSessionEpoch) {
-          syncBlobsInBackground([]);
+        const isCurrentBlobJob = blobInFlight === myBlobJob;
+        if (isCurrentBlobJob) blobInFlight = null;
+        if (epoch === syncSessionEpoch && isCurrentBlobJob) {
+          if (bgPrefetchTimer) {
+            clearTimeout(bgPrefetchTimer);
+            bgPrefetchTimer = null;
+          }
+          bgDownloadAbort = null;
+          bgDownloadDocId = null;
+          useSync.getState().set({ blobProgress: '' });
+          const stillQueued = Object.values(useSync.getState().pendingUploads ?? {}).some((u) => u.status === 'queued');
+          if (stillQueued && useSync.getState().token) {
+            syncBlobsInBackground([]);
+          }
         }
       }
     })();
+    blobInFlight = myBlobJob;
   })();
 }
 
@@ -898,15 +956,19 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
   if (!st.serverUrl || !st.token) return false;
   if (inFlight) {
     rerunQueued = true;
+    if (opts?.full) rerunFull = true;
     return inFlight;
   }
 
   const epoch = syncSessionEpoch;
-  inFlight = (async () => {
+  let mySyncJob!: Promise<boolean>;
+  mySyncJob = (async () => {
     const sync = useSync.getState();
     const useDelta = !opts?.full && sync.lastRevision > 0;
     const dirtySnap = cloneDirty(sync.dirty);
-    const delSnap = cloneTombstones(useDelta ? sync.dirtyTombstones : sync.tombstones);
+    const delSnap = useDelta
+      ? cloneTombstones(sync.dirtyTombstones)
+      : mergeTombstoneMaps(sync.tombstones, sync.dirtyTombstones);
     const settingsDirtySeqSnap = sync.dirtySettingsSeq || (sync.dirtySettings ? 1 : 0);
 
     sync.set({ status: 'syncing', progress: useDelta ? '增量同步…' : '同步数据…', lastError: '' });
@@ -932,7 +994,7 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
           ]);
 
       let settingsPayload: { updatedAt: number; encrypted: string } | undefined;
-      if (sync.syncSettings && sync.encKeyB64 && (!useDelta || settingsDirtySeqSnap > 0)) {
+      if (canSendSettings(sync) && (!useDelta || settingsDirtySeqSnap > 0)) {
         const curSettings = useSettings.getState();
         const updatedAt = sync.settingsUpdatedAt || (curSettings.providers.length > 0 ? 1 : 0);
         if (updatedAt > 0) {
@@ -968,55 +1030,60 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       // Discard response if the user logged out or switched accounts while this request was in flight
       if (epoch !== syncSessionEpoch) return false;
 
-      // Clear only the dirty generation sequences we actually sent (preserving edits made while in-flight)
-      useSync.getState().clearDirty(dirtySnap, delSnap, settingsPayload ? settingsDirtySeqSnap : 0);
-      applyProxyHint(normalizeServerUrl(sync.serverUrl), res.proxy);
-      const postSync = useSync.getState();
-      const stillDirty = postSync.dirty;
-      const stillDel = postSync.dirtyTombstones;
+      const postSyncBeforeClear = useSync.getState();
+      const stillDirty = postSyncBeforeClear.dirty;
+      const stillDel = postSyncBeforeClear.dirtyTombstones;
 
+      // Apply merged records back into local IndexedDB BEFORE clearing dirty flags / advancing revision,
+      // so any local transaction failure leaves dirty/delete intent intact and retries cleanly.
       const remote = res.state;
+      let appliedRemoteSettings: { settings: Partial<SyncedSettings>; updatedAt: number } | null = null;
       if (res.mode !== 'unchanged' && remote) {
-        // Apply merged records back into local IndexedDB without triggering local change hooks
-        suppressHooks = true;
-        try {
-          const del = { ...emptyTombstones(), ...(remote.deleted ?? {}) };
-          const keepRemote = <T>(list: T[], table: SyncTable, keyOf: (x: T) => string) =>
-            list.filter((item) => {
-              const k = keyOf(item);
-              if (stillDirty[table]?.[k]) return false;
-              if (table !== 'translations' && stillDel[table]?.[k]) return false;
-              return true;
-            });
-          const rDocs = keepRemote(Object.values(remote.docs ?? {}), 'docs', (d) => d.id);
-          const rCols = keepRemote(Object.values(remote.collections ?? {}), 'collections', (c) => c.id);
-          const rNotes = keepRemote(Object.values(remote.notes ?? {}), 'notes', (n) => n.id);
-          const rInks = keepRemote(Object.values(remote.inks ?? {}), 'inks', (s) => s.id);
-          const rGlos = keepRemote(Object.values(remote.glossary ?? {}), 'glossary', (g) => g.id);
-          const rChats = keepRemote(Object.values(remote.chats ?? {}), 'chats', (c) => c.id);
-          const rTrans = keepRemote(Object.values(remote.translations ?? {}), 'translations', (t) => t.key);
-          const hasDeletes =
-            Object.keys(del.docs).length > 0 ||
-            Object.keys(del.collections).length > 0 ||
-            Object.keys(del.notes).length > 0 ||
-            Object.keys(del.inks).length > 0 ||
-            Object.keys(del.glossary).length > 0 ||
-            Object.keys(del.chats).length > 0;
-          const hasPuts = rDocs.length + rCols.length + rNotes.length + rInks.length + rGlos.length + rChats.length + rTrans.length > 0;
+        const del = { ...emptyTombstones(), ...(remote.deleted ?? {}) };
+        const keepRemote = <T>(list: T[], table: SyncTable, keyOf: (x: T) => string) =>
+          list.filter((item) => {
+            const k = keyOf(item);
+            // Protect items edited while this merge was in flight (seq newer than what we sent)
+            const curSeq = stillDirty[table]?.[k] ?? 0;
+            const sentSeq = dirtySnap[table]?.[k] ?? 0;
+            if (curSeq > sentSeq) return false;
+            if (table !== 'translations') {
+              const curDel = stillDel[table]?.[k] ?? 0;
+              const sentDel = delSnap[table]?.[k] ?? 0;
+              if (curDel > sentDel) return false;
+            }
+            return true;
+          });
+        const rDocs = keepRemote(Object.values(remote.docs ?? {}), 'docs', (d) => d.id);
+        const rCols = keepRemote(Object.values(remote.collections ?? {}), 'collections', (c) => c.id);
+        const rNotes = keepRemote(Object.values(remote.notes ?? {}), 'notes', (n) => n.id);
+        const rInks = keepRemote(Object.values(remote.inks ?? {}), 'inks', (s) => s.id);
+        const rGlos = keepRemote(Object.values(remote.glossary ?? {}), 'glossary', (g) => g.id);
+        const rChats = keepRemote(Object.values(remote.chats ?? {}), 'chats', (c) => c.id);
+        const rTrans = keepRemote(Object.values(remote.translations ?? {}), 'translations', (t) => t.key);
+        const hasDeletes =
+          Object.keys(del.docs).length > 0 ||
+          Object.keys(del.collections).length > 0 ||
+          Object.keys(del.notes).length > 0 ||
+          Object.keys(del.inks).length > 0 ||
+          Object.keys(del.glossary).length > 0 ||
+          Object.keys(del.chats).length > 0;
+        const hasPuts = rDocs.length + rCols.length + rNotes.length + rInks.length + rGlos.length + rChats.length + rTrans.length > 0;
 
-          if (hasDeletes || hasPuts) {
+        if (hasDeletes || hasPuts) {
+          await withHooksSuppressed(async () => {
             await db.transaction('rw', [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations], async () => {
               for (const id of Object.keys(del.docs ?? {})) {
-                if (!remote.docs?.[id] && !stillDirty.docs?.[id]) {
+                if (!remote.docs?.[id] && (stillDirty.docs?.[id] ?? 0) <= (dirtySnap.docs?.[id] ?? 0)) {
                   await db.docs.delete(id);
                   await db.blobs.delete(id);
                 }
               }
-              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && !stillDirty.collections?.[id]) await db.collections.delete(id);
-              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && !stillDirty.notes?.[id]) await db.notes.delete(id);
-              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && !stillDirty.inks?.[id]) await db.inks.delete(id);
-              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && !stillDirty.glossary?.[id]) await db.glossary.delete(id);
-              for (const id of Object.keys(del.chats ?? {})) if (!remote.chats?.[id] && !stillDirty.chats?.[id]) await db.chats.delete(id);
+              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && (stillDirty.collections?.[id] ?? 0) <= (dirtySnap.collections?.[id] ?? 0)) await db.collections.delete(id);
+              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && (stillDirty.notes?.[id] ?? 0) <= (dirtySnap.notes?.[id] ?? 0)) await db.notes.delete(id);
+              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && (stillDirty.inks?.[id] ?? 0) <= (dirtySnap.inks?.[id] ?? 0)) await db.inks.delete(id);
+              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && (stillDirty.glossary?.[id] ?? 0) <= (dirtySnap.glossary?.[id] ?? 0)) await db.glossary.delete(id);
+              for (const id of Object.keys(del.chats ?? {})) if (!remote.chats?.[id] && (stillDirty.chats?.[id] ?? 0) <= (dirtySnap.chats?.[id] ?? 0)) await db.chats.delete(id);
 
               if (rDocs.length) await db.docs.bulkPut(rDocs);
               if (rCols.length) await db.collections.bulkPut(rCols);
@@ -1026,33 +1093,49 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
               if (rChats.length) await db.chats.bulkPut(rChats);
               if (rTrans.length) await db.translations.bulkPut(rTrans);
             });
-            // If new translations arrived for the currently open paper, re-hydrate visible translated pages automatically
-            const curDocId = useReader.getState().docId;
-            if (curDocId && rTrans.some((t) => t.docId === curDocId)) {
-              useReader.getState().bumpTransVersion();
-            }
+          });
+          if (epoch !== syncSessionEpoch) return false;
+          // If new translations arrived for the currently open paper, re-hydrate visible translated pages automatically
+          const curDocId = useReader.getState().docId;
+          if (curDocId && rTrans.some((t) => t.docId === curDocId)) {
+            useReader.getState().bumpTransVersion();
           }
+        }
 
-          // Apply E2E-decrypted remote settings if newer (unless edited locally while request was in flight)
-          if (sync.syncSettings && sync.encKeyB64 && remote.settings?.encrypted && !postSync.dirtySettings && !postSync.dirtySettingsSeq) {
-            const localTs = useSync.getState().settingsUpdatedAt;
-            if (remote.settings.updatedAt > localTs) {
-              const dec = await decryptPayload<Partial<SyncedSettings>>(remote.settings.encrypted, sync.encKeyB64);
-              if (dec && Array.isArray(dec.providers)) {
-                const next = dec.prompts?.chatSystem
-                  ? { ...dec, prompts: { ...dec.prompts, chatSystem: normalizeChatSystem(dec.prompts.chatSystem) } }
-                  : dec;
-                useSettings.getState().set(next);
-                useSync.getState().set({ settingsUpdatedAt: remote.settings.updatedAt });
-              }
+        // Decrypt remote settings OUTSIDE hook suppression so concurrent user edits aren't swallowed
+        if (canSendSettings(sync) && remote.settings?.encrypted) {
+          const localTs = useSync.getState().settingsUpdatedAt;
+          if (remote.settings.updatedAt > localTs) {
+            const dec = await decryptPayload<Partial<SyncedSettings>>(remote.settings.encrypted, sync.encKeyB64);
+            if (epoch !== syncSessionEpoch) return false;
+            if (dec && Array.isArray(dec.providers)) {
+              const next = dec.prompts?.chatSystem
+                ? { ...dec, prompts: { ...dec.prompts, chatSystem: normalizeChatSystem(dec.prompts.chatSystem) } }
+                : dec;
+              appliedRemoteSettings = { settings: next, updatedAt: remote.settings.updatedAt };
             }
           }
-        } finally {
-          suppressHooks = false;
         }
       }
 
-      if (hasPendingLocalChanges()) {
+      if (epoch !== syncSessionEpoch) return false;
+
+      // Clear only the dirty generation sequences we actually sent (preserving edits made while in-flight)
+      useSync.getState().clearDirty(dirtySnap, delSnap, settingsPayload ? settingsDirtySeqSnap : 0);
+      applyProxyHint(normalizeServerUrl(sync.serverUrl), res.proxy);
+
+      if (appliedRemoteSettings) {
+        const afterClear = useSync.getState();
+        if (!afterClear.dirtySettings && !afterClear.dirtySettingsSeq) {
+          await withHooksSuppressed(() => {
+            useSettings.getState().set(appliedRemoteSettings!.settings);
+            useSync.getState().set({ settingsUpdatedAt: appliedRemoteSettings!.updatedAt });
+          });
+        }
+      }
+
+      // Only rerun immediately for syncable metadata changes (NEVER for pendingUploads or unsendable settings)
+      if (countSyncableDirtyMeta() > 0) {
         rerunQueued = true;
       }
 
@@ -1075,6 +1158,8 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       return true;
     } catch (e) {
       if (epoch !== syncSessionEpoch) return false;
+      rerunQueued = false;
+      rerunFull = false;
       const err = e as Error & { status?: number };
       if (err.status === 401) {
         useSync.getState().set({ status: 'error', progress: '', lastError: '登录已失效，请重新登录' });
@@ -1083,17 +1168,26 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       }
       return false;
     } finally {
-      inFlight = null;
-      if (rerunQueued && epoch === syncSessionEpoch) {
-        rerunQueued = false;
-        setTimeout(() => void syncNow(), 350);
-      } else {
-        rerunQueued = false;
+      const isCurrentSyncJob = inFlight === mySyncJob;
+      if (isCurrentSyncJob) inFlight = null;
+      if (epoch === syncSessionEpoch && isCurrentSyncJob) {
+        if (rerunQueued) {
+          const nextFull = rerunFull;
+          rerunQueued = false;
+          rerunFull = false;
+          setTimeout(() => {
+            if (epoch === syncSessionEpoch) void syncNow(nextFull ? { full: true } : undefined);
+          }, 350);
+        } else {
+          rerunQueued = false;
+          rerunFull = false;
+        }
       }
     }
   })();
+  inFlight = mySyncJob;
 
-  return inFlight;
+  return mySyncJob;
 }
 
 let autoInit = false;
@@ -1119,12 +1213,9 @@ export function initAutoSync() {
     const cur = useSettings.getState();
     const sameOrigin = cur.proxyUrl && cur.proxyUrl.replace(/\/+$/, '') === location.origin.replace(/\/+$/, '');
     if (sameOrigin && cur.proxyToken) {
-      suppressHooks = true;
-      try {
+      void withHooksSuppressed(() => {
         cur.set({ proxyToken: '' });
-      } finally {
-        suppressHooks = false;
-      }
+      });
     }
   }
 
@@ -1132,12 +1223,12 @@ export function initAutoSync() {
   for (const name of tables) {
     const tbl = db[name];
     tbl.hook('deleting', (primKey) => {
-      if (suppressHooks) return;
+      if (isHooksSuppressed()) return;
       useSync.getState().recordDelete(name, String(primKey));
       scheduleAutoSync(1800);
     });
     tbl.hook('creating', (primKey, obj) => {
-      if (suppressHooks) return;
+      if (isHooksSuppressed()) return;
       const id = String(primKey ?? (obj as { id?: string })?.id ?? '');
       if (id) useSync.getState().markDirty(name, id);
       if (name === 'docs' && useSync.getState().token) {
@@ -1158,7 +1249,7 @@ export function initAutoSync() {
       scheduleAutoSync(2000);
     });
     tbl.hook('updating', (mods, primKey, obj) => {
-      if (suppressHooks) return;
+      if (isHooksSuppressed()) return;
       useSync.getState().markDirty(name, String(primKey));
       if (name === 'docs' && useSync.getState().token) {
         const next = { ...(obj as Partial<DocRecord>), ...(mods as Partial<DocRecord>) };
@@ -1183,13 +1274,13 @@ export function initAutoSync() {
     });
   }
   db.translations.hook('creating', (primKey, obj) => {
-    if (suppressHooks) return;
+    if (isHooksSuppressed()) return;
     const key = String(primKey ?? (obj as { key?: string })?.key ?? '');
     if (key) useSync.getState().markDirty('translations', key);
     scheduleAutoSync(5000);
   });
   db.translations.hook('updating', (mods, primKey) => {
-    if (suppressHooks) return;
+    if (isHooksSuppressed()) return;
     useSync.getState().markDirty('translations', String(primKey));
     scheduleAutoSync(5000);
     if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
@@ -1199,7 +1290,7 @@ export function initAutoSync() {
 
   // Track local settings edits for E2E settings sync
   useSettings.subscribe((cur, prev) => {
-    if (suppressHooks) return;
+    if (isHooksSuppressed()) return;
     const changed = SYNCED_SETTING_KEYS.some((k) => JSON.stringify(cur[k]) !== JSON.stringify(prev[k]));
     if (changed) {
       useSync.getState().markSettingsDirty(Date.now());

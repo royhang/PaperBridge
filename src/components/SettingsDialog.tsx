@@ -1072,13 +1072,14 @@ function LanShareCard({
 }: {
   currentServerUrl: string;
   loggedInUser: string;
-  onUseLocalServer: (url: string) => void;
+  onUseLocalServer: (url: string, inviteCode?: string) => void;
 }) {
   const api = desktop()?.lanShare;
   const [status, setStatus] = useState<LanShareStatus | null>(null);
   const [portInput, setPortInput] = useState('8787');
   const [busy, setBusy] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
 
   useEffect(() => {
     if (!api) return;
@@ -1139,6 +1140,27 @@ function LanShareCard({
       setTimeout(() => setCopiedUrl((cur) => (cur === url ? '' : cur)), 1800);
     } catch {
       /* ignore */
+    }
+  };
+
+  const copyInviteCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const resetInviteCode = async () => {
+    if (!status) return;
+    setBusy(true);
+    try {
+      const st = await api.configure({ resetInviteCode: true });
+      setStatus(st);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1218,9 +1240,27 @@ function LanShareCard({
             <div className="hint">未检测到局域网 IPv4 地址，请确认电脑已连接 Wi-Fi 或以太网后点击「刷新地址」。</div>
           )}
 
+          {status.inviteCode && (
+            <div className="lan-url-row" style={{ marginTop: 8 }}>
+              <span className="hint" style={{ fontSize: 12 }}>
+                配对邀请码（新设备注册用）：
+              </span>
+              <code className="lan-url-code" style={{ letterSpacing: '0.12em', fontWeight: 700 }}>
+                {status.inviteCode}
+              </code>
+              <div className="spacer" />
+              <button className="btn sm" onClick={() => void copyInviteCode(status.inviteCode!)}>
+                {copiedCode ? '✓ 已复制' : '复制'}
+              </button>
+              <button className="btn sm ghost" disabled={busy} onClick={() => void resetInviteCode()}>
+                重置邀请码
+              </button>
+            </div>
+          )}
+
           <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
             {!loggedInUser ? (
-              <button className="btn sm primary" onClick={() => onUseLocalServer(status.localUrl)}>
+              <button className="btn sm primary" onClick={() => onUseLocalServer(status.localUrl, status.inviteCode)}>
                 一键填入本机同步地址（{status.localUrl}）
               </button>
             ) : connectedToLan ? (
@@ -1235,7 +1275,7 @@ function LanShareCard({
           </div>
 
           <div className="hint" style={{ marginTop: 6, lineHeight: 1.55 }}>
-            提示：首次开启如 Windows 防火墙弹窗，请勾选「专用网络」并允许访问；iPad 登录同步后会自动复用本机代理（含 Clash/VPN），无需单独配代理。
+            提示：局域网共享采用明文 HTTP，请仅在可信的家庭或个人 Wi-Fi 下开启。首次开启如 Windows 防火墙弹窗，请勾选「专用网络」并允许访问；新设备注册时需填写上方 6 位配对邀请码，重置后旧码立即失效（已登录设备不受影响）。
           </div>
         </div>
       )}
@@ -1296,8 +1336,9 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
     }
   };
 
-  const useLocalLanServer = (localUrl: string) => {
+  const useLocalLanServer = (localUrl: string, lanInviteCode?: string) => {
     setServerInput(localUrl);
+    if (lanInviteCode) setInviteCode(lanInviteCode);
     void testServer(localUrl);
   };
 
@@ -1618,10 +1659,15 @@ function SyncSection({ onOpenSection }: { onOpenSection: (s: SettingsSection) =>
         </div>
       </div>
 
-      {mode === 'register' && (serverInfo?.inviteRequired || inviteCode) && (
+      {mode === 'register' && (
         <div className="field">
-          <label>注册邀请码</label>
-          <input className="input" value={inviteCode} onChange={(e) => setInviteCode(e.target.value)} placeholder="服务器设置了邀请码时填写" />
+          <label>{serverInfo?.inviteRequired ? '注册邀请码（必填）' : '注册邀请码（如服务器或局域网共享已启用）'}</label>
+          <input
+            className="input"
+            value={inviteCode}
+            onChange={(e) => setInviteCode(e.target.value)}
+            placeholder={serverInfo?.inviteRequired ? '请输入 6 位配对码或服务器邀请码' : '可选：若服务器要求邀请码请在此填写'}
+          />
         </div>
       )}
 

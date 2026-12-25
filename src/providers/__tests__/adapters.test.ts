@@ -393,4 +393,52 @@ describe('provider registry', () => {
     const { body } = expectPost(fetch.mock.calls[0], 'https://translation.googleapis.com/language/translate/v2?key=secret', signal);
     expect(JSON.parse(String(body))).toEqual({ q: ['Hello'], target: 'zh-CN', source: 'en', format: 'text' });
   });
+
+  it('skips benign OpenAI and Gemini SSE heartbeats while propagating chunk errors', async () => {
+    const oa = mockedProvider('openai');
+    if (!('chat' in oa.provider)) throw new Error('expected LLM provider');
+    oa.fetch.mockResolvedValueOnce(
+      response('data: \n\ndata: ping\n\n' + event({ choices: [{ delta: { content: 'Hi' } }] }) + 'data: heartbeat\n\ndata: [DONE]\n\n'),
+    );
+    await expect(collect(oa.provider.chat({ messages, signal: oa.signal }))).resolves.toEqual(['Hi']);
+
+    oa.fetch.mockResolvedValueOnce(response(event({ error: { message: 'stream failed' } })));
+    await expect(collect(oa.provider.chat({ messages, signal: oa.signal }))).rejects.toMatchObject({
+      message: 'stream failed',
+    });
+
+    const gm = mockedProvider('gemini');
+    if (!('chat' in gm.provider)) throw new Error('expected LLM provider');
+    gm.fetch.mockResolvedValueOnce(
+      response('data: keep-alive\n\n' + event({ candidates: [{ content: { parts: [{ text: 'Yo' }] } }] })),
+    );
+    await expect(collect(gm.provider.chat({ messages, signal: gm.signal }))).resolves.toEqual(['Yo']);
+
+    gm.fetch.mockResolvedValueOnce(response(event({ error: { message: 'gemini failed' } })));
+    await expect(collect(gm.provider.chat({ messages, signal: gm.signal }))).rejects.toMatchObject({
+      message: 'gemini failed',
+    });
+
+    // event:error must never be masked by heartbeat filtering, and corrupt JSON after partial output must throw
+    oa.fetch.mockResolvedValueOnce(response('event: error\ndata: ping\n\n'));
+    await expect(collect(oa.provider.chat({ messages, signal: oa.signal }))).rejects.toMatchObject({
+      message: 'ping',
+    });
+    gm.fetch.mockResolvedValueOnce(response('event: error\ndata: ping\n\n'));
+    await expect(collect(gm.provider.chat({ messages, signal: gm.signal }))).rejects.toMatchObject({
+      message: 'ping',
+    });
+    oa.fetch.mockResolvedValueOnce(
+      response(event({ choices: [{ delta: { content: 'Partial' } }] }) + 'data: {truncated\n\n'),
+    );
+    await expect(collect(oa.provider.chat({ messages, signal: oa.signal }))).rejects.toMatchObject({
+      message: 'OpenAI returned invalid stream data',
+    });
+    gm.fetch.mockResolvedValueOnce(
+      response(event({ candidates: [{ content: { parts: [{ text: 'Partial' }] } }] }) + 'data: {truncated\n\n'),
+    );
+    await expect(collect(gm.provider.chat({ messages, signal: gm.signal }))).rejects.toMatchObject({
+      message: 'Gemini returned invalid stream data',
+    });
+  });
 });

@@ -42,8 +42,11 @@ vi.mock('../../pdfout/translatePdf', async (importOriginal) => {
 });
 
 import {
+  MAX_RESIDENT_RENDERED_PAGES,
+  ensureTranslatedPageRendered,
   evictFullTextSession,
   getFullTextLiveState,
+  isFatalFullTextError,
   isFullTextActive,
   pauseFullText,
   resumeFullText,
@@ -52,6 +55,8 @@ import {
   stopFullText,
   waitWhilePaused,
 } from '../fulltext';
+import { ProviderError } from '../../providers/types';
+import { NoProviderError } from '../translate';
 import { useReader } from '../../store/reader';
 import { saveReaderSnapshot } from '../../store/tabs';
 
@@ -226,5 +231,44 @@ describe('full-text translation pause, resume, and multi-document concurrency', 
       expect(useReader.getState().pageStates[0]?.status).toBe('done');
       expect(useReader.getState().pageStates[1]?.status).toBe('done');
     });
+  });
+
+  it('classifies fatal full-text errors accurately without aborting on arbitrary "Key" text', () => {
+    expect(isFatalFullTextError(new NoProviderError('翻译'))).toBe(true);
+    expect(isFatalFullTextError(new ProviderError('Unauthorized', 401))).toBe(true);
+    expect(isFatalFullTextError(new ProviderError('Forbidden', 403))).toBe(true);
+    expect(isFatalFullTextError(new ProviderError('Model not found', 404))).toBe(true);
+    expect(isFatalFullTextError(new ProviderError('Temporary Key limit retryable', 429))).toBe(false);
+    expect(isFatalFullTextError(new Error('Key feature translation timed out'))).toBe(false);
+  });
+
+  it('evicts old translated page bytes beyond LRU cap while preserving done status and rebuilding without API calls', async () => {
+    const pageCount = MAX_RESIDENT_RENDERED_PAGES + 4;
+    const bytes = await makeDummyPdfBytes(
+      Array.from({ length: pageCount }, (_, i) => `Page ${i + 1} has an academic sentence long enough to translate cleanly.`),
+    );
+    await db.blobs.put({ id: 'doc-lru', blob: new Blob([bytes.slice()], { type: 'application/pdf' }) });
+    const pdf = { numPages: pageCount } as unknown as PDFDocumentProxy;
+
+    useReader.getState().open('doc-lru', 'LRU Test', pdf, pageCount - 1);
+    await runFullText({ from: 0, to: pageCount - 1 });
+
+    await vi.waitFor(() => {
+      const live = getFullTextLiveState('doc-lru');
+      expect(live?.pageStates[0]?.status).toBe('done');
+      expect(live?.pageStates[pageCount - 1]?.status).toBe('done');
+      // Oldest unprotected page 0 should have its bytes evicted while preserving status: 'done'
+      expect(live?.pageStates[0]?.bytes).toBeUndefined();
+      // Active page near the end stays resident
+      expect(live?.pageStates[pageCount - 1]?.bytes).toBeDefined();
+    });
+
+    const callsBefore = translateCalls.length;
+    await ensureTranslatedPageRendered(0);
+    await vi.waitFor(() => {
+      expect(getFullTextLiveState('doc-lru')?.pageStates[0]?.bytes).toBeDefined();
+    });
+    expect(translateCalls.length).toBe(callsBefore);
+    evictFullTextSession('doc-lru');
   });
 });
