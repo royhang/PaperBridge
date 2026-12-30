@@ -90,6 +90,7 @@ export interface OptionalColors {
   hoverOn: string;
   topLine: string;
   topAccent: string;
+  topErr: string;
   /** 分区之间的线、行与行之间的线、控件描边 */
   line: string;
   rule: string;

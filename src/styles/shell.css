@@ -67,6 +67,7 @@
     --primary: var(--top-primary);
     --primary-ink: var(--top-primary-ink);
     --accent: var(--top-accent);
+    --err: var(--top-err);
     --line: var(--top-line);
     background-color: var(--top);
     color: var(--top-ink);
@@ -157,6 +158,29 @@
 
   .status[data-tone='err'] {
     color: var(--err);
+  }
+
+  .status.compact {
+    width: max(var(--h), calc(var(--icon) + var(--pad-tool) * 2));
+    padding: 0;
+    contain: layout style;
+  }
+
+  .status.compact[data-tone='err']::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: var(--err);
+    pointer-events: none;
+  }
+
+  .status-t.num {
+    min-width: 9.5ch;
+    text-align: left;
   }
 
   .opendoc {

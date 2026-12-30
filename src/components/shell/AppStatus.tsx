@@ -5,13 +5,13 @@ import { usePwaInstall } from '../../lib/pwa';
 import { checkForUpdates, type UpdateInfo } from '../../services/update';
 import { usePdfExport } from '../../store/pdfExport';
 import { Icon } from '../../ui/Icon';
-import { useSyncState, type Tone } from './useSyncState';
+import { nextQuietSyncLatch, useSyncState, type Tone } from './useSyncState';
 
-function Pill({ tone, icon, label, tip, onClick, onContextMenu }: { tone: Tone; icon: 'cloud' | 'download' | 'refresh'; label: string; tip: string; onClick: () => void; onContextMenu?: () => void }) {
+function Pill({ tone, icon, label, tip, compact = false, num = false, onClick, onContextMenu }: { tone: Tone; icon: 'cloud' | 'download' | 'refresh'; label: string; tip: string; compact?: boolean; num?: boolean; onClick: () => void; onContextMenu?: () => void }) {
   return (
     <button
       type="button"
-      className="tool status"
+      className={compact ? 'tool status compact' : 'tool status'}
       data-tone={tone}
       aria-label={label || tip}
       data-tip={tip}
@@ -23,7 +23,7 @@ function Pill({ tone, icon, label, tip, onClick, onContextMenu }: { tone: Tone; 
       }}
     >
       {tone === 'busy' ? <span className="spin" /> : <Icon name={icon} />}
-      {label && <span className="status-t">{label}</span>}
+      {!compact && label && <span className={num ? 'status-t num' : 'status-t'}>{label}</span>}
     </button>
   );
 }
@@ -38,7 +38,7 @@ function ExportStatus() {
   if (!job) return null;
   const open = () => openDialog(job.docId);
   if (job.status === 'running') {
-    return <Pill tone="busy" icon="download" label={running.length > 1 ? `导出 ${running.length} 篇` : `导出 ${Math.round(job.frac * 100)}%`} tip={`正在导出「${job.title}」：${job.msg}`} onClick={open} />;
+    return <Pill tone="busy" icon="download" label={running.length > 1 ? `导出 ${running.length} 篇` : `导出 ${Math.round(job.frac * 100)}%`} tip={`正在导出「${job.title}」：${job.msg}`} num onClick={open} />;
   }
   const hide = () => hideBanner(job.docId);
   return job.status === 'error' ? (
@@ -48,12 +48,16 @@ function ExportStatus() {
   );
 }
 
-/** 顶栏上的状态：新版本、导出进度、云同步。`quiet` 时云同步没事就不占地方。 */
+/** 顶栏上的状态：新版本、导出进度、云同步。`quiet` 时云同步没事就不占地方；出错后在重试期间保持占位避免抖动。 */
 export function AppStatus({ quiet = false }: { quiet?: boolean }) {
   const state = useSyncState();
   const webUpdate = usePwaInstall((s) => s.webUpdateReady);
   const applyWebUpdate = usePwaInstall((s) => s.applyWebUpdate);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [hadError, setHadError] = useState(false);
+  const nextHadError = nextQuietSyncLatch(state.tone, hadError);
+  if (nextHadError !== hadError) setHadError(nextHadError);
+  const showSync = !quiet || state.tone === 'err' || (nextHadError && state.tone === 'busy');
   useEffect(() => {
     if (desktop()) void checkForUpdates().then((info) => info?.hasUpdate && setUpdate(info)).catch(() => {});
   }, []);
@@ -67,7 +71,7 @@ export function AppStatus({ quiet = false }: { quiet?: boolean }) {
         </a>
       )}
       <ExportStatus />
-      {(!quiet || state.label) && <Pill tone={state.tone} icon="cloud" label={state.label} tip={state.tip} onClick={state.run} onContextMenu={() => openSettings('sync')} />}
+      {showSync && <Pill tone={state.tone} icon="cloud" label={state.label} tip={state.tip} compact onClick={state.run} onContextMenu={() => openSettings('sync')} />}
     </>
   );
 }

@@ -53,6 +53,8 @@ function problems(v: Vars): string[] {
   const top = ground('--top');
   check('--top-ink', top, 4.5, '--top');
   check('--top-ink-2', top, 4.5, '--top');
+  check('--top-err', top, 4.5, '--top');
+  check('--top-err', over(v['--top-hover'], top), 4.5, '--top 悬停');
   check('--top-ink', over(v['--top-hover'], top), 4.5, '--top 悬停');
   check('--top-ink', over(v['--top-fill'], top), 4.5, '--top 上的控件');
   check('--top-select-ink', over(v['--top-select'], top), 4.5, '--top 上的选中');

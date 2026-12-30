@@ -1,4 +1,4 @@
-import { contrast, fade, ok } from './color';
+import { contrast, fade, fromHex, mix, ok, readable } from './color';
 import type { Colors, CoreColors, OptionalColors, Shape } from './types';
 
 export const SANS = `-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', sans-serif`;
@@ -97,6 +97,22 @@ export function completeColors(core: CoreColors & Partial<OptionalColors>, dark:
   const primary = core.primary ?? core.accent;
   const segOn = core.segOn ?? core.select;
   const segInk = core.segInk ?? core.selectInk;
+  const err = core.err ?? STATUS[mode].err;
+  const top = core.top ?? core.bar;
+  const topHover = core.topHover ?? core.hover;
+  const topGrounds = [top];
+  const hoverMatch = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/.exec(topHover);
+  if (top.startsWith('#') && hoverMatch) {
+    const hoverHex = `#${hoverMatch.slice(1, 4).map((v) => Number(v).toString(16).padStart(2, '0')).join('')}`;
+    topGrounds.push(mix(top, hoverHex, Number(hoverMatch[4])));
+  } else if (topHover.startsWith('#')) {
+    topGrounds.push(topHover);
+  }
+  const topErr =
+    core.topErr ??
+    (top.startsWith('#') && err.startsWith('#') && topGrounds.some((g) => contrast(err, g) < 4.5)
+      ? readable(fromHex(err), topGrounds, 4.5)
+      : err);
   return {
     top: core.bar,
     topInk: core.ink,
@@ -112,6 +128,7 @@ export function completeColors(core: CoreColors & Partial<OptionalColors>, dark:
     hoverOn: contrast(core.primaryInk, '#000000') > contrast(core.primaryInk, '#ffffff') ? 'rgba(0, 0, 0, 0.13)' : 'rgba(255, 255, 255, 0.2)',
     topLine: line,
     topAccent: core.accent,
+    topErr,
     line,
     rule: NONE,
     edge: NONE,

@@ -1,4 +1,4 @@
-import { contrast, fade, fromHex, inkOn, mix, ok } from './color';
+import { contrast, fade, fromHex, inkOn, mix, ok, readable } from './color';
 import { completeColors, DEFAULT_SHAPE, KAI, MONO, SANS, SERIF } from './defaults';
 import { sanitizeFontName, type Look, type Mode, type PaperId, type TopChoice, type Tune, type UiFontChoice } from './look';
 import { paperVars, resolvePaper } from './paper';
@@ -63,11 +63,18 @@ function topColors(choice: Tinted, colors: Colors, accent: Accent, dark: boolean
   const spare = contrast(ink, ground) > 10.5;
   const bright = contrast(ink, '#000000') > contrast(ink, '#ffffff');
   const wash = (a: number) => (spare ? fade(ink, a) : bright ? fade('#000000', a * 1.3) : fade('#ffffff', a * 2.6));
+  const topHover = wash(0.1);
+  const hoverMatch = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/.exec(topHover);
+  const topGrounds = hoverMatch
+    ? [ground, mix(ground, `#${hoverMatch.slice(1, 4).map((v) => Number(v).toString(16).padStart(2, '0')).join('')}`, Number(hoverMatch[4]))]
+    : [ground];
+  const errTry = readable(bright ? { l: 76, c: 0.11, h: 22 } : { l: 48, c: 0.17, h: 25 }, topGrounds, 4.5);
+  const topErr = topGrounds.every((g) => contrast(errTry, g) >= 4.5) ? errTry : ink;
   return {
     top: ground,
     topInk: ink,
     topInk2: contrast(soft, ground) >= 4.5 ? soft : ink,
-    topHover: wash(0.1),
+    topHover,
     topFill: wash(0.12),
     topSelect: joined ? colors.bar : wash(0.2),
     topSelectInk: joined ? colors.ink : ink,
@@ -77,6 +84,7 @@ function topColors(choice: Tinted, colors: Colors, accent: Accent, dark: boolean
     topPrimaryInk: ground,
     topLine: 'transparent',
     topAccent: ink,
+    topErr,
   };
 }
 
