@@ -25,7 +25,7 @@ const storage = vi.hoisted(() => {
   return { map, mockStorage };
 });
 
-import { useSettings, type Settings } from '../settings';
+import { DEFAULT_CONCURRENCY, MAX_CONCURRENCY, clampConcurrency, useSettings, type Settings } from '../settings';
 
 describe('settings defaults and v2 migration', () => {
   it('defaults chatContextMode to full and chatCompactionMode to llm', () => {
@@ -83,5 +83,27 @@ describe('settings defaults and v2 migration', () => {
     await useSettings.persist.rehydrate();
     expect(useSettings.getState().chatContextMode).toBe('smart');
     expect(useSettings.getState().chatCompactionMode).toBe('instant');
+  });
+
+  it('defaults concurrency to 3 and clamps up to 10', () => {
+    expect(DEFAULT_CONCURRENCY).toBe(3);
+    expect(MAX_CONCURRENCY).toBe(10);
+    expect(useSettings.getState().concurrency).toBe(3);
+
+    expect(clampConcurrency(undefined)).toBe(3);
+    expect(clampConcurrency(0)).toBe(3);
+    expect(clampConcurrency(Number.NaN)).toBe(3);
+    expect(clampConcurrency(Number.POSITIVE_INFINITY)).toBe(3);
+    expect(clampConcurrency(-2)).toBe(1);
+    expect(clampConcurrency(1)).toBe(1);
+    expect(clampConcurrency(7)).toBe(7);
+    expect(clampConcurrency(10)).toBe(10);
+    expect(clampConcurrency(25)).toBe(10);
+
+    useSettings.getState().set({ concurrency: 8 });
+    expect(useSettings.getState().concurrency).toBe(8);
+    useSettings.getState().set({ concurrency: 99 });
+    expect(useSettings.getState().concurrency).toBe(10);
+    useSettings.getState().set({ concurrency: DEFAULT_CONCURRENCY });
   });
 });

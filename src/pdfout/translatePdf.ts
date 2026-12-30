@@ -21,7 +21,7 @@ import { inkStrokeLayer } from '../lib/ink';
 import { noteLayer } from '../lib/selection';
 import type { Paragraph } from '../pdf/types';
 import { cacheWriter, translateBatch, translateText } from '../services/translate';
-import { getSettings } from '../store/settings';
+import { clampConcurrency, getSettings } from '../store/settings';
 import { addPageCommentAnnotations, burnPageVectorAnnotations, type PdfAnnotationOptions } from './annotations';
 import { assembleInterleaved, assembleSideBySide, hidePageLinkBorders, sideBySideGeometry } from './assemble';
 import { PLACEHOLDER_RULE, throwIfAborted, withRetry } from './common';
@@ -1054,7 +1054,7 @@ export async function repairTranslations(plan: PagePlan, raw: string[], ctx: Tra
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(3, batches.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(clampConcurrency(getSettings().concurrency), batches.length) }, worker));
   return retry.map((x) => x.k);
 }
 
@@ -1588,7 +1588,7 @@ export async function buildTranslatedPdf(opts: PdfTranslateOptions): Promise<Pdf
       say(`翻译 ${done}/${all.length} 段`, 0.05 + 0.75 * (done / all.length));
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(3, s.concurrency)) }, worker));
+  await Promise.all(Array.from({ length: clampConcurrency(s.concurrency) }, worker));
   throwIfAborted(opts.signal);
   say('校验译文…', 0.82);
   // all pages at once: the shared request slots (services/limiter.ts) keep the total within the cap

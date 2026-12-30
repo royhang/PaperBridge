@@ -1,4 +1,4 @@
-import { useSettings } from '../../store/settings';
+import { DEFAULT_CONCURRENCY, MAX_CONCURRENCY, clampConcurrency, useSettings } from '../../store/settings';
 import { isLLM } from './kinds';
 
 export function TranslateSection() {
@@ -48,8 +48,8 @@ export function TranslateSection() {
         <div className="cols">
           <label className="field">
             <span>全文翻译并发请求数：{s.concurrency}</span>
-            <input type="range" min={1} max={3} value={Math.min(3, s.concurrency)} onChange={(e) => s.set({ concurrency: Number(e.target.value) })} />
-            <span className="hint">上限为 3，过高易触发接口限流。</span>
+            <input type="range" min={1} max={MAX_CONCURRENCY} value={clampConcurrency(s.concurrency)} onChange={(e) => s.set({ concurrency: Number(e.target.value) })} />
+            <span className="hint">上限为 {MAX_CONCURRENCY}，默认 {DEFAULT_CONCURRENCY}；过高易触发接口限流。</span>
           </label>
           <label className="field">
             <span>单次请求合并段落数：{s.batchSize}</span>

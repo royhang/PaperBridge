@@ -51,7 +51,13 @@ vi.mock('../../services/translate', () => ({
   translateBatch: async (texts: string[]) => texts.map(fake),
   translateText: async (text: string) => fake(text),
 }));
-vi.mock('../../store/settings', () => ({ getSettings: () => ({ batchSize: 8, concurrency: 2, targetLang: 'zh-CN' }) }));
+vi.mock('../../store/settings', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../store/settings')>();
+  return {
+    ...actual,
+    getSettings: () => ({ batchSize: 8, concurrency: 2, targetLang: 'zh-CN' }),
+  };
+});
 vi.mock('../fonts', async () => {
   const { createSubsetter } = await import('../subset');
   const wasm = readFileSync(join(process.cwd(), 'node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm'));

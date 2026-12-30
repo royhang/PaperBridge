@@ -12,8 +12,13 @@ export type ChatContextMode = 'smart' | 'full' | 'none';
 export type ChatCompactionMode = 'instant' | 'llm';
 export type TagColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
 
-export const MAX_CONCURRENCY = 3;
-export const clampConcurrency = (n: number | undefined) => Math.max(1, Math.min(MAX_CONCURRENCY, Math.round(Number(n) || MAX_CONCURRENCY)));
+export const DEFAULT_CONCURRENCY = 3;
+export const MAX_CONCURRENCY = 10;
+export const clampConcurrency = (n: number | undefined) => {
+  const num = Number(n);
+  const val = Number.isFinite(num) && num !== 0 ? Math.round(num) : DEFAULT_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_CONCURRENCY, val));
+};
 
 export const TAG_COLORS: { id: TagColor; label: string }[] = [
   { id: 'red', label: '红（精读核心）' },
@@ -67,7 +72,7 @@ export interface Settings {
   pdfTheme: PdfTheme;
   /** Visual style and its adjustments (src/theme). Stays on this device: an e-ink tablet and a desktop rarely want the same one. */
   look: Look;
-  /** Max parallel requests during full-text translation (capped at 3). */
+  /** Max parallel requests during full-text translation (default 3, capped at 10). */
   concurrency: number;
   /** Paragraphs per LLM request in full-text mode. */
   batchSize: number;
@@ -119,7 +124,7 @@ export const useSettings = create<SettingsStore>()(
       theme: 'system',
       pdfTheme: 'auto',
       look: DEFAULT_LOOK,
-      concurrency: 3,
+      concurrency: DEFAULT_CONCURRENCY,
       batchSize: 6,
       prompts: DEFAULT_PROMPTS,
       chatMode: 'extended',

@@ -15,7 +15,7 @@ import { PLACEHOLDER_RULE, withRetry } from '../pdfout/common';
 import { RETRYABLE_ISSUE_SET, summarizeDiagnostics } from '../pdfout/diagnostics';
 import type { PageDiag, PageItem, PagePlan } from '../pdfout/translatePdf';
 import { ProviderError } from '../providers/types';
-import { getSettings } from '../store/settings';
+import { clampConcurrency, getSettings } from '../store/settings';
 import { useReader, type PageState, type ParaState } from '../store/reader';
 import { patchReaderSnapshot, registerFullTextActiveChecker, registerFullTextEvictor } from '../store/tabs';
 import {
@@ -752,7 +752,7 @@ export async function runFullText(range?: { from: number; to: number }) {
         pageProgress(plan);
         // while the queue is short (the first page, "仅本页") a page is split so every request slot has work —
         // requests are output-bound, so three parallel batches finish about three times sooner than one big one
-        const conc = Math.max(1, Math.min(3, s.concurrency));
+        const conc = clampConcurrency(s.concurrency);
         const baseSize = Math.max(1, s.batchSize);
         const fanoutCap = queue.length < conc ? Math.max(1, Math.ceil(todo.length / conc)) : undefined;
         queue.push(...makeBatches(todo, baseSize, fanoutCap));
@@ -811,7 +811,7 @@ export async function runFullText(range?: { from: number; to: number }) {
     }
   };
 
-  const tasks = [produce(), ...Array.from({ length: Math.max(1, Math.min(3, s.concurrency)) }, worker)];
+  const tasks = [produce(), ...Array.from({ length: clampConcurrency(s.concurrency) }, worker)];
   try {
     await Promise.all(tasks);
   } catch (e) {
