@@ -304,6 +304,10 @@
     scrollbar-width: none;
   }
 
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+
   .tabs::after {
     content: '';
     position: absolute;

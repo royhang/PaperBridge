@@ -1,4 +1,5 @@
 import { contrast, fade, fromHex, mix, ok, readable } from './color';
+import type { ScrollbarTone } from './look';
 import type { Colors, CoreColors, OptionalColors, Shape } from './types';
 
 export const SANS = `-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', sans-serif`;
@@ -91,6 +92,22 @@ const STATUS = {
   dark: { ok: '#8fd0a4', okBg: '#22352a', warn: '#e5bd6a', warnBg: '#3b3120', err: '#f19a93', errBg: '#3f2927' },
 };
 
+const SCROLL_ALPHAS: Record<ScrollbarTone, { light: [number, number, number]; dark: [number, number, number] }> = {
+  soft: { light: [0.26, 0.42, 0.58], dark: [0.24, 0.38, 0.54] },
+  normal: { light: [0.42, 0.58, 0.74], dark: [0.38, 0.54, 0.70] },
+  strong: { light: [0.58, 0.74, 0.88], dark: [0.54, 0.70, 0.85] },
+};
+
+export function scrollColors(ink: string, dark: boolean, tone: ScrollbarTone = 'normal') {
+  const [idle, hover, active] = SCROLL_ALPHAS[tone][dark ? 'dark' : 'light'];
+  const tint = (a: number) => (ink.startsWith('#') ? fade(ink, a) : ink);
+  return {
+    scrollThumb: tint(idle),
+    scrollThumbHover: tint(hover),
+    scrollThumbActive: tint(active),
+  };
+}
+
 export function completeColors(core: CoreColors & Partial<OptionalColors>, dark: boolean): Colors {
   const mode = dark ? 'dark' : 'light';
   const line = core.line ?? NONE;
@@ -151,6 +168,7 @@ export function completeColors(core: CoreColors & Partial<OptionalColors>, dark:
     star: DOTS[mode].dotYellow,
     progress: core.accent,
     selection: core.accent.startsWith('#') ? fade(core.accent, dark ? 0.34 : 0.22) : ok(60, 0.1, 250, 0.3),
+    ...scrollColors(core.ink, dark, 'normal'),
     ...DOTS[mode],
     ...STATUS[mode],
     shPane: NO_SHADOW,

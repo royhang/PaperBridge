@@ -106,3 +106,41 @@ it('书卷风格的阅读顶栏排布沿用原版', () => {
   expect(STYLES.book.layout.labels).toBe(STYLES.classic.layout.labels);
   expect(STYLES.book.layout.title).toBe(STYLES.classic.layout.title);
 });
+
+describe('滚动条外观设置', () => {
+  it('默认值与非法值回退', () => {
+    expect(readLook({})).toMatchObject({ scrollbarSize: 'normal', scrollbarTone: 'normal' });
+    expect(readLook({ scrollbarSize: 'huge', scrollbarTone: 'neon' })).toMatchObject({
+      scrollbarSize: 'normal',
+      scrollbarTone: 'normal',
+    });
+    expect(readLook({ scrollbarSize: 'wide', scrollbarTone: 'strong' })).toMatchObject({
+      scrollbarSize: 'wide',
+      scrollbarTone: 'strong',
+    });
+  });
+
+  it('不同粗细和显眼程度生成对应变量', () => {
+    const thin = themeOf({ scrollbarSize: 'thin' }, 'light').vars;
+    const normal = themeOf({ scrollbarSize: 'normal' }, 'light').vars;
+    const wide = themeOf({ scrollbarSize: 'wide' }, 'light').vars;
+    expect(thin).toMatchObject({ '--scroll-w': '9px', '--scroll-pad': '2px', '--scroll-min': '40px', '--scroll-ff': 'thin' });
+    expect(normal).toMatchObject({ '--scroll-w': '12px', '--scroll-pad': '2px', '--scroll-min': '52px', '--scroll-ff': 'auto' });
+    expect(wide).toMatchObject({ '--scroll-w': '15px', '--scroll-pad': '2px', '--scroll-min': '64px', '--scroll-ff': 'auto' });
+
+    const soft = themeOf({ scrollbarTone: 'soft' }, 'light').vars;
+    const strong = themeOf({ scrollbarTone: 'strong' }, 'light').vars;
+    expect(soft['--scroll-thumb']).not.toBe(normal['--scroll-thumb']);
+    expect(normal['--scroll-thumb']).not.toBe(strong['--scroll-thumb']);
+    expect(normal['--scroll-thumb-hover']).not.toBe(normal['--scroll-thumb']);
+    expect(normal['--scroll-thumb-active']).not.toBe(normal['--scroll-thumb-hover']);
+  });
+
+  it('浅色界面搭配深色纸并启用界面联动时，阅读区滚动条切换为深色极性', () => {
+    const t = themeOf({ followPaper: true, scrollbarTone: 'normal' }, 'light', 'dark');
+    expect(t.reader?.dark).toBe(true);
+    expect(t.reader?.vars['--scroll-thumb']).toBeDefined();
+    expect(t.reader?.vars['--scroll-thumb']).not.toBe(t.vars['--scroll-thumb']);
+    expect(t.reader?.vars['--scroll-thumb']).toBe(themeOf({ scrollbarTone: 'normal' }, 'dark', 'dark').reader?.vars['--scroll-thumb']);
+  });
+});

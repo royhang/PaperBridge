@@ -853,6 +853,10 @@
       scrollbar-width: none;
     }
 
+    .libbar-row::-webkit-scrollbar {
+      display: none;
+    }
+
     .libbar-row > * {
       flex: none;
     }

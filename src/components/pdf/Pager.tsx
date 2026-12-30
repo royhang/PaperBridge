@@ -5,7 +5,8 @@ import { Icon } from '../../ui/Icon';
 
 /** 屏幕最下面放不下整行时，从哪里切：那半行整个留给下一屏。 */
 function cutLine(viewer: HTMLElement): number {
-  const { top, bottom } = viewer.getBoundingClientRect();
+  const { top } = viewer.getBoundingClientRect();
+  const bottom = top + viewer.clientHeight;
   let cut = bottom;
   for (const page of viewer.querySelectorAll('.page')) {
     const p = page.getBoundingClientRect();
@@ -27,7 +28,11 @@ export function Pager({ viewer, pages }: { viewer: RefObject<HTMLDivElement | nu
 
   const cover = useCallback(() => {
     const v = viewer.current;
-    if (v && mask.current) mask.current.style.height = `${Math.max(0, v.clientHeight - cutLine(v))}px`;
+    const m = mask.current;
+    if (!v || !m) return;
+    m.style.height = `${Math.max(0, v.clientHeight - cutLine(v))}px`;
+    m.style.right = `${Math.max(0, v.offsetWidth - v.clientWidth)}px`;
+    m.style.bottom = `${60 + Math.max(0, v.offsetHeight - v.clientHeight)}px`;
   }, [viewer]);
 
   const turn = useCallback(
@@ -55,12 +60,15 @@ export function Pager({ viewer, pages }: { viewer: RefObject<HTMLDivElement | nu
     };
     later();
     v.addEventListener('scroll', later, { passive: true });
-    // 文字层比画面晚一点才有，来了再量一次
+    // 文字层比画面晚一点才有，来了再量一次；窗口尺寸或滚动条粗细变化时也重新量
     const mo = new MutationObserver(later);
     mo.observe(v, { childList: true, subtree: true });
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(later) : null;
+    ro?.observe(v);
     return () => {
       clearTimeout(timer);
       mo.disconnect();
+      ro?.disconnect();
       v.removeEventListener('scroll', later);
     };
   }, [viewer, cover]);

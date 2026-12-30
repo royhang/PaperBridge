@@ -107,3 +107,31 @@ describe.each(STYLE_IDS)('%s 的字都看得清', (id) => {
     }
   });
 });
+
+describe('滚动条对比度与档位', () => {
+  it('默认档位在所有风格的桌面与面板底色上清晰可见，且柔和 < 清晰 < 醒目', () => {
+    const ratioOf = (v: Vars, token: string, surface: '--desk' | '--panel') => {
+      const base = v['--desk'].startsWith('#') ? v['--desk'] : v['--bg'];
+      const g = over(v[surface], base);
+      return contrast(over(v[token], g), g);
+    };
+    for (const id of STYLE_IDS) {
+      for (const dark of [false, true]) {
+        const soft = theme(id, dark, undefined, { scrollbarTone: 'soft' }).vars;
+        const normal = theme(id, dark, undefined, { scrollbarTone: 'normal' }).vars;
+        const strong = theme(id, dark, undefined, { scrollbarTone: 'strong' }).vars;
+        for (const surface of ['--desk', '--panel'] as const) {
+          const label = `${id} dark=${dark} ${surface}`;
+          const idleSoft = ratioOf(soft, '--scroll-thumb', surface);
+          const idleNormal = ratioOf(normal, '--scroll-thumb', surface);
+          const idleStrong = ratioOf(strong, '--scroll-thumb', surface);
+          expect(idleNormal, `${label} idle`).toBeGreaterThanOrEqual(2.0);
+          expect(ratioOf(normal, '--scroll-thumb-hover', surface), `${label} hover`).toBeGreaterThanOrEqual(3.0);
+          expect(ratioOf(normal, '--scroll-thumb-active', surface), `${label} active`).toBeGreaterThanOrEqual(4.5);
+          expect(idleSoft, `${label} soft<normal`).toBeLessThan(idleNormal);
+          expect(idleNormal, `${label} normal<strong`).toBeLessThan(idleStrong);
+        }
+      }
+    }
+  });
+});

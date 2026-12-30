@@ -265,6 +265,10 @@
     scrollbar-width: none;
   }
 
+  .tabstrip::-webkit-scrollbar {
+    display: none;
+  }
+
   .doctab {
     position: relative;
     display: flex;
@@ -833,10 +837,18 @@
     max-width: 340px;
   }
 
-  .option-c > .seg {
+  .option-c > .line {
+    max-width: 100%;
+  }
+
+  .option-c .seg {
     max-width: 100%;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .option-c .seg::-webkit-scrollbar {
+    display: none;
   }
 
   .slider {

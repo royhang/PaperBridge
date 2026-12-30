@@ -181,6 +181,30 @@ export function LookSection() {
             />
           </Option>
         )}
+        <Option label="滚动条" hint="分别调整粗细（含最小滑块长度）与未悬停时的显眼程度；Firefox 下仅区分细/标准。">
+          <div className="line wrap">
+            <Seg
+              label="滚动条粗细"
+              value={look.scrollbarSize}
+              onChange={(scrollbarSize) => setLook({ scrollbarSize })}
+              options={[
+                { value: 'thin', label: '细' },
+                { value: 'normal', label: '标准' },
+                { value: 'wide', label: '宽' },
+              ]}
+            />
+            <Seg
+              label="滚动条显眼程度"
+              value={look.scrollbarTone}
+              onChange={(scrollbarTone) => setLook({ scrollbarTone })}
+              options={[
+                { value: 'soft', label: '柔和' },
+                { value: 'normal', label: '清晰' },
+                { value: 'strong', label: '醒目' },
+              ]}
+            />
+          </div>
+        </Option>
         <Option label="动画">
           <Seg
             label="动画"

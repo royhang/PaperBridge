@@ -348,6 +348,10 @@
       right var(--t-3) var(--ease-out);
   }
 
+  .strip::-webkit-scrollbar {
+    display: none;
+  }
+
   @starting-style {
     .strip {
       opacity: 0;
@@ -530,7 +534,7 @@
   .pager-mask {
     position: absolute;
     z-index: 3;
-    right: 12px;
+    right: 0;
     bottom: 60px;
     left: 0;
     height: 0;
@@ -868,13 +872,13 @@
     /* 工具条横过来放在底部 */
     .strip {
       top: auto;
-      right: 8px !important;
-      bottom: 10px;
-      left: 8px !important;
+      right: max(8px, var(--scroll-w) + 2px) !important;
+      bottom: max(10px, var(--scroll-w) + 2px);
+      left: max(8px, var(--scroll-w) + 2px) !important;
       flex-direction: row;
       justify-content: center;
       width: fit-content;
-      max-width: calc(100% - 16px);
+      max-width: calc(100% - max(16px, var(--scroll-w) * 2 + 4px));
       margin: 0 auto;
       overflow: auto hidden;
       translate: none;

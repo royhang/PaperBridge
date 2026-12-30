@@ -115,6 +115,9 @@ export interface OptionalColors {
   star: string;
   progress: string;
   selection: string;
+  scrollThumb: string;
+  scrollThumbHover: string;
+  scrollThumbActive: string;
   dotRed: string;
   dotOrange: string;
   dotYellow: string;

@@ -14,6 +14,14 @@ export const PAPERS = [
 ] as const;
 export type PaperId = (typeof PAPERS)[number]['id'];
 
+/** 滚动条粗细（同时决定滑块最小长度）。 */
+export const SCROLLBAR_SIZES = ['thin', 'normal', 'wide'] as const;
+export type ScrollbarSize = (typeof SCROLLBAR_SIZES)[number];
+
+/** 滚动条未悬停时的显眼程度。 */
+export const SCROLLBAR_TONES = ['soft', 'normal', 'strong'] as const;
+export type ScrollbarTone = (typeof SCROLLBAR_TONES)[number];
+
 /** 顶栏颜色：不上色、主题色、淡主题色、深色，或者自己调的一种颜色。 */
 export type TopChoice = 'none' | 'accent' | 'tint' | 'dark' | { l: number; c: number; h: number };
 const NAMED_TOPS = ['none', 'accent', 'tint', 'dark'] as const;
@@ -61,6 +69,8 @@ export interface Look {
   density: 'compact' | 'normal' | 'roomy';
   /** 圆角，1 是风格本来的 */
   corner: number;
+  scrollbarSize: ScrollbarSize;
+  scrollbarTone: ScrollbarTone;
   motion: 'full' | 'less' | 'off';
 }
 
@@ -77,6 +87,8 @@ export const DEFAULT_LOOK: Look = {
   uiScale: 1,
   density: 'normal',
   corner: 1,
+  scrollbarSize: 'normal',
+  scrollbarTone: 'normal',
   motion: 'full',
 };
 
@@ -125,6 +137,8 @@ export function readLook(raw: unknown): Look {
     uiScale: num(r.uiScale, 0.85, 1.4, d.uiScale),
     density: oneOf(r.density, ['compact', 'normal', 'roomy'] as const, d.density),
     corner: num(r.corner, 0, 2, d.corner),
+    scrollbarSize: oneOf(r.scrollbarSize, SCROLLBAR_SIZES, d.scrollbarSize),
+    scrollbarTone: oneOf(r.scrollbarTone, SCROLLBAR_TONES, d.scrollbarTone),
     motion: oneOf(r.motion, ['full', 'less', 'off'] as const, d.motion),
   };
 }

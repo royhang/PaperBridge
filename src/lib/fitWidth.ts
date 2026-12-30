@@ -18,7 +18,8 @@ export function computeFitWidthScale(opts: {
   const { width, pageWidth, cols, maxScale = MAX_READER_SCALE } = opts;
   const free = width - (cols - 1) * PAGE_GAP;
   if (!(free > 100) || !(pageWidth > 0)) return null;
-  return clampReaderScale(Math.min(free / (cols * pageWidth), maxScale));
+  const raw = Math.min(free / (cols * pageWidth), maxScale);
+  return clampReaderScale(Math.floor(raw * 100 + 1e-9) / 100);
 }
 
 /**

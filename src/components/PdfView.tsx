@@ -289,7 +289,7 @@ export function PdfView() {
   }, []);
   const commitFit = useCallback(() => {
     const next = fitScale(freeWidth());
-    if (next !== null && Math.abs(next - useReader.getState().scale) >= 0.01) applyFitScale(next);
+    if (next !== null && Math.abs(next - useReader.getState().scale) >= 0.005) applyFitScale(next);
     else clearPreview();
   }, [fitScale, freeWidth, applyFitScale, clearPreview]);
   const previewFit = useCallback(() => {

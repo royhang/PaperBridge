@@ -66,13 +66,13 @@
   }
 
   [data-style='material'] .strip {
-    right: 10px;
+    right: max(10px, var(--scroll-w) + 2px);
     left: auto;
   }
 
   @media (min-width: 641px) {
     [data-style='material'] .desk {
-      --in-r: calc(var(--strip) + 24px);
+      --in-r: calc(var(--strip) + max(10px, var(--scroll-w) + 2px) + 14px);
       --in-l: var(--pad-desk);
     }
   }

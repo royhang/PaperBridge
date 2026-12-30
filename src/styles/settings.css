@@ -364,6 +364,10 @@
       scrollbar-width: none;
     }
 
+    .settings-nav::-webkit-scrollbar {
+      display: none;
+    }
+
     .settings-nav .row {
       width: auto;
       flex: none;

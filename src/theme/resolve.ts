@@ -1,6 +1,6 @@
 import { contrast, fade, fromHex, inkOn, mix, ok, readable } from './color';
-import { completeColors, DEFAULT_SHAPE, KAI, MONO, SANS, SERIF } from './defaults';
-import { sanitizeFontName, type Look, type Mode, type PaperId, type TopChoice, type Tune, type UiFontChoice } from './look';
+import { completeColors, DEFAULT_SHAPE, KAI, MONO, SANS, scrollColors, SERIF } from './defaults';
+import { sanitizeFontName, type Look, type Mode, type PaperId, type ScrollbarTone, type TopChoice, type Tune, type UiFontChoice } from './look';
 import { paperVars, resolvePaper } from './paper';
 import { STYLES } from './styles';
 import { materialRoles } from './styles/material';
@@ -89,6 +89,11 @@ function topColors(choice: Tinted, colors: Colors, accent: Accent, dark: boolean
 }
 
 const DENSITY = { compact: { h: -3, row: -3, item: -6, bar: -4 }, normal: { h: 0, row: 0, item: 0, bar: 0 }, roomy: { h: 4, row: 5, item: 10, bar: 6 } };
+const SCROLLBAR_SIZE = {
+  thin: { w: 9, pad: 2, min: 40, ff: 'thin' },
+  normal: { w: 12, pad: 2, min: 52, ff: 'auto' },
+  wide: { w: 15, pad: 2, min: 64, ff: 'auto' },
+} as const;
 const FONTS = { sans: SANS, serif: SERIF, kai: KAI };
 const UI_FONTS = { sans: SANS, serif: SERIF, kai: KAI, mono: MONO };
 
@@ -138,16 +143,22 @@ function shapeVars(style: StyleDef, input: ThemeInput, env: Env): Vars {
   out['--fs-read'] = px(input.readSize);
   out['--font-mono'] = MONO;
   if (look.readLead) out['--lead'] = String(look.readLead);
+  const sb = SCROLLBAR_SIZE[look.scrollbarSize];
+  out['--scroll-w'] = px(sb.w);
+  out['--scroll-pad'] = px(sb.pad);
+  out['--scroll-min'] = px(sb.min);
+  out['--scroll-ff'] = sb.ff;
   return out;
 }
 
 /** tint 是纸的颜色：阅读界面跟着纸色走时，底色和最亮的面都带一点它。 */
-function colorsFor(style: StyleDef, tune: Tune | undefined, dark: boolean, tint?: { h: number; c: number }): Colors {
+function colorsFor(style: StyleDef, tune: Tune | undefined, dark: boolean, tint?: { h: number; c: number }, scrollbarTone: ScrollbarTone = 'normal'): Colors {
   const accent = accentOf(style, tune);
   const base = tint ? { h: tint.h, c: Math.min(0.028, tint.c * 0.7) } : tune?.base;
   const p: Palette = { dark, h: accent.h, s: accent.s, nh: base?.h, nc: base?.c, white: tint ? ok(98.6, Math.min(0.016, tint.c * 0.5), tint.h) : '#ffffff' };
   if (style.id === 'material') p.material = materialRoles(accent.h, dark, base?.h);
-  const colors = completeColors(style.colors(p), dark);
+  const completed = completeColors(style.colors(p), dark);
+  const colors = { ...completed, ...scrollColors(completed.ink, dark, scrollbarTone) };
   const top = tune?.top ?? style.top ?? 'none';
   return top === 'none' || !style.tunes.top ? colors : { ...colors, ...topColors(top, colors, accent, dark, style.layout) };
 }
@@ -165,7 +176,7 @@ export function accentSwatch(id: StyleId, accent: Accent, dark: boolean): string
 export function previewVars(id: StyleId, input: ThemeInput, env: Env): Vars {
   const style = STYLES[id];
   const dark = isDark(input.mode, env.systemDark);
-  const colors = colorsFor(style, input.look.tunes[id], dark);
+  const colors = colorsFor(style, input.look.tunes[id], dark, undefined, input.look.scrollbarTone);
   const paper = resolvePaper(input.paper, input.look.paper, colors, dark);
   return { ...shapeVars(style, input, env), ...colorVars(colors), ...paperVars(paper, id === 'ink') };
 }
@@ -176,7 +187,7 @@ export function resolveTheme(input: ThemeInput, env: Env): Theme {
   const tune = look.tunes[look.style];
   const dark = isDark(input.mode, env.systemDark);
   const gray = look.style === 'ink';
-  const colors = colorsFor(style, tune, dark);
+  const colors = colorsFor(style, tune, dark, undefined, look.scrollbarTone);
   const paper = resolvePaper(input.paper, look.paper, colors, dark);
   const page = paperVars(paper, gray);
   const vars = { ...shapeVars(style, input, env), ...colorVars(colors), ...page };
@@ -187,7 +198,7 @@ export function resolveTheme(input: ThemeInput, env: Env): Theme {
     const tint = fromHex(paper.color);
     // 深色纸把周围也变暗。反过来不成立：选了深色界面的人，不想因为纸浅周围就亮起来
     const around = dark || paper.dark;
-    reader = { dark: around, vars: { ...colorVars(colorsFor(style, tune, around, tint.c > 0.008 ? tint : undefined)), ...page } };
+    reader = { dark: around, vars: { ...colorVars(colorsFor(style, tune, around, tint.c > 0.008 ? tint : undefined, look.scrollbarTone)), ...page } };
   }
   // 正在看的论文，标签和下面的工具栏连成一片
   vars['--tab-doc'] = (reader?.vars ?? vars)['--top-select'];

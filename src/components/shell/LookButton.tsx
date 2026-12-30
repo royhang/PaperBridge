@@ -44,7 +44,7 @@ export function LookButton({ align = 'end' }: { align?: 'start' | 'end' }) {
             openSettings('look');
           }}
         >
-          更多：字体、行距、疏密、圆角、动画
+          更多：字体、行距、疏密、圆角、滚动条、动画
         </button>
       </Popover>
     </>

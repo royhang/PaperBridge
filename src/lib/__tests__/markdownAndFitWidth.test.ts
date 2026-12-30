@@ -76,6 +76,7 @@ describe('computeFitWidthScale & useReader fit mode', () => {
     expect(computeFitWidthScale({ width: 0, pageWidth: 600, cols: 1 })).toBeNull();
     expect(computeFitWidthScale({ width: 100, pageWidth: 600, cols: 1 })).toBeNull();
     expect(computeFitWidthScale({ width: 900, pageWidth: 600, cols: 1 })).toBe(1.5);
+    expect(computeFitWidthScale({ width: 915, pageWidth: 612, cols: 1 })).toBe(1.49);
     expect(computeFitWidthScale({ width: 900, pageWidth: 600, cols: 1, maxScale: 1.3 })).toBe(1.3);
     // dual: (1214 - 14) / (2 * 600) = 1
     expect(computeFitWidthScale({ width: 1214, pageWidth: 600, cols: 2 })).toBe(1);
