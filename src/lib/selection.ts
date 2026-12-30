@@ -54,6 +54,11 @@ export function mergeRects(rects: NRect[]): NRect[] {
   return out;
 }
 
+/** Reject `.endOfContent` / full-page overlay artifacts before merging or computing popup bounds. */
+export function isOversizedSelectionArtifact(width: number, height: number, pageW: number, pageH: number): boolean {
+  return (height > Math.max(96, pageH * 0.25) && width > pageW * 0.7) || height > pageH * 0.45;
+}
+
 /**
  * Merge fragmented PDF.js text-layer client rects into smooth, continuous, overlap-free visual
  * highlight bands per line (preserving multi-column gutters and dropping `.endOfContent` artifacts).
@@ -77,7 +82,7 @@ export function mergeVisualSelectionRects(
   const boxes: Box[] = [];
   for (const r of rects) {
     if (r.width <= 0.5 || r.height <= 0.5) continue;
-    if ((r.height > Math.max(96, pageH * 0.25) && r.width > pageW * 0.7) || r.height > pageH * 0.45) continue;
+    if (isOversizedSelectionArtifact(r.width, r.height, pageW, pageH)) continue;
     const x0 = Math.max(0, Math.min(pageW, r.left));
     const y0 = Math.max(0, Math.min(pageH, r.top));
     const x1 = Math.max(0, Math.min(pageW, r.left + r.width));
@@ -238,6 +243,10 @@ export function resolveSelectionTarget(
         const b = boxes[i];
         if (!b || b.width <= 0 || b.height <= 0) continue;
         if (cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom) {
+          if (isOversizedSelectionArtifact(r.width, r.height, b.width, b.height)) {
+            matched = true;
+            break;
+          }
           const key = `${layer}:${i}`;
           const entry = byTarget.get(key) ?? { pageIndex: i, layer, localRects: [], pageW: b.width, pageH: b.height };
           entry.localRects.push({

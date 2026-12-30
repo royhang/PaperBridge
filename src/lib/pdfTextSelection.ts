@@ -72,9 +72,112 @@ export function pageLayerOf(node: Node | null | undefined): InkTarget | null {
  * across pages also covers the other column; pdf.css makes that column unselectable while this attribute is set.
  */
 function lockColumn(layer: InkTarget | null) {
-  const root = document.documentElement;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (!root?.dataset) return;
   if (layer) root.dataset.selecting = layer;
   else delete root.dataset.selecting;
+}
+
+function activeSelectionColumn(selection: Selection | null): InkTarget | null {
+  if (!selection || selection.rangeCount === 0 || (selection.isCollapsed && !isPointerDown)) return null;
+  return pageLayerOf(selection.anchorNode);
+}
+
+function isSingleColumnContained(selection: Selection, column: InkTarget | null, root?: Element | null): boolean {
+  if (selection.rangeCount !== 1) return false;
+  const range = selection.getRangeAt(0);
+  const anc = range.commonAncestorContainer;
+  if (root && !root.contains(anc)) return false;
+  const el = anc instanceof Element ? anc : anc?.parentElement;
+  const page = el?.closest('.page');
+  if (!page) return false;
+  return !column || pageLayerOf(page) === column;
+}
+
+/**
+ * Extract text strictly from the locked column's `.textLayer` nodes across ALL ranges.
+ * Older Chromium / WebView builds include `user-select: none` nodes in `selection.toString()`,
+ * so cross-page dual-view copy/translate/ask must filter at the DOM node level.
+ */
+export function extractColumnSelectionText(
+  selection: Selection,
+  column: InkTarget | null,
+  root?: Element | null,
+): string {
+  if (selection.rangeCount === 0) return '';
+  if (isSingleColumnContained(selection, column, root)) {
+    return selection.toString();
+  }
+
+  const out: string[] = [];
+  let lastTextLayer: Element | null = null;
+
+  const pushTextNode = (node: Text, range: Range) => {
+    const parent = node.parentElement;
+    if (!parent) return;
+    if (root && !root.contains(node)) return;
+    if (parent.closest('.endOfContent')) return;
+    const tl = parent.closest('.textLayer');
+    if (!tl) return;
+    if (column && pageLayerOf(tl) !== column) return;
+    const value = node.nodeValue ?? '';
+    if (!value) return;
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : value.length;
+    if (end <= start) return;
+    const piece = value.slice(start, end);
+    if (!piece) return;
+    if (lastTextLayer && lastTextLayer !== tl && out.length > 0) {
+      out.push('\n\n');
+    }
+    lastTextLayer = tl;
+    out.push(piece);
+  };
+
+  for (let i = 0; i < selection.rangeCount; i++) {
+    const range = selection.getRangeAt(i);
+    if (range.collapsed) continue;
+    const anc = range.commonAncestorContainer;
+    if (anc.nodeType === Node.TEXT_NODE) {
+      pushTextNode(anc as Text, range);
+      continue;
+    }
+    if (typeof document === 'undefined' || typeof document.createTreeWalker !== 'function') continue;
+    const walker = document.createTreeWalker(anc, 1 | 4 /* ELEMENT_NODE | TEXT_NODE */);
+    let cur = walker.nextNode();
+    while (cur) {
+      let intersects = false;
+      try {
+        intersects = range.intersectsNode(cur);
+      } catch {
+        intersects = false;
+      }
+      if (intersects) {
+        if (cur.nodeType === Node.TEXT_NODE) {
+          pushTextNode(cur as Text, range);
+        } else if (cur.nodeName === 'BR') {
+          const el = cur as Element;
+          const tl = el.closest('.textLayer');
+          if (
+            tl &&
+            (!root || root.contains(el)) &&
+            !el.closest('.endOfContent') &&
+            (!column || pageLayerOf(tl) === column)
+          ) {
+            if (lastTextLayer && lastTextLayer !== tl && out.length > 0) {
+              out.push('\n\n');
+            } else {
+              out.push('\n');
+            }
+            lastTextLayer = tl;
+          }
+        }
+      }
+      cur = walker.nextNode();
+    }
+  }
+
+  return out.join('');
 }
 
 function resetLayer(endDiv: HTMLElement, textLayerDiv: HTMLElement) {
@@ -180,28 +283,49 @@ function enableGlobalListeners() {
     'pointerdown',
     (e) => {
       isPointerDown = true;
-      // The locked column can't start a selection, so release it when the next one begins there.
-      const layer = e.button === 0 ? pageLayerOf(e.target as Node) : null;
-      if (layer && layer !== document.documentElement.dataset.selecting) lockColumn(null);
+      const curLock = document.documentElement?.dataset?.selecting;
+      const layer = pageLayerOf(e.target as Node);
+      // Release lock when starting a primary click in the opposite column or outside pages,
+      // or right-clicking the opposite column with no active selection.
+      if (e.button === 0) {
+        if (!layer || layer !== curLock) lockColumn(null);
+      } else if (e.button === 2 && layer && layer !== curLock) {
+        lockColumn(null);
+      }
     },
     { signal },
   );
-  document.addEventListener(
-    'pointerup',
-    () => {
-      isPointerDown = false;
-      resetAllLayers();
-      lockColumn(pageLayerOf(document.getSelection()?.anchorNode));
-    },
-    { signal },
-  );
-  // A touch that turns into scrolling keeps the current selection.
-  document.addEventListener('pointercancel', () => lockColumn(pageLayerOf(document.getSelection()?.anchorNode)), { signal });
+  const finishPointer = () => {
+    isPointerDown = false;
+    resetAllLayers();
+    lockColumn(activeSelectionColumn(document.getSelection()));
+  };
+  document.addEventListener('pointerup', finishPointer, { signal });
+  // A touch that turns into scrolling must still reset isPointerDown while keeping any valid selection.
+  document.addEventListener('pointercancel', finishPointer, { signal });
   window.addEventListener(
     'blur',
     () => {
       isPointerDown = false;
       resetAllLayers();
+      lockColumn(null);
+    },
+    { signal },
+  );
+  document.addEventListener(
+    'copy',
+    (e) => {
+      const sel = document.getSelection();
+      const column = activeSelectionColumn(sel);
+      if (!sel || sel.isCollapsed || !column) return;
+      const anchorEl = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+      const viewerRoot = anchorEl?.closest('.viewer') ?? null;
+      if (isSingleColumnContained(sel, column, viewerRoot)) return;
+      const filtered = extractColumnSelectionText(sel, column, viewerRoot);
+      if (e.clipboardData) {
+        e.clipboardData.setData('text/plain', filtered);
+        e.preventDefault();
+      }
     },
     { signal },
   );
@@ -217,7 +341,7 @@ function enableGlobalListeners() {
     'selectionchange',
     () => {
       const selection = document.getSelection();
-      const column = pageLayerOf(selection?.anchorNode);
+      const column = activeSelectionColumn(selection);
       lockColumn(column);
       if (!selection || selection.rangeCount === 0) {
         clearAllSelectionVisuals();
@@ -333,6 +457,7 @@ export function registerPdfTextLayer(textLayerDiv: HTMLElement, endDiv: HTMLElem
       globalAC.abort();
       globalAC = null;
       isPointerDown = false;
+      lockColumn(null);
     }
   };
 }

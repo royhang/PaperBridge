@@ -78,6 +78,22 @@ describe('PDF selection & dual-layer highlight helpers', () => {
     expect(res).toMatchObject({ pageIndex: 1, layer: 'original', multiPage: true, bounds: { left: 140, top: 600, right: 440, bottom: 748 } });
   });
 
+  it('ignores oversized full-page artifacts before computing winning page, multiPage, and popup bounds', () => {
+    const orig = [box(100, 50, 400, 600), box(100, 670, 400, 600)];
+    const rects = [
+      { left: 110, top: 55, width: 380, height: 590 }, // oversized page overlay artifact on page 0
+      { left: 140, top: 700, width: 200, height: 18 },
+      { left: 140, top: 730, width: 180, height: 18 },
+    ];
+    const res = resolveSelectionTarget(rects, orig, []);
+    expect(res).toMatchObject({
+      pageIndex: 1,
+      layer: 'original',
+      multiPage: false,
+      bounds: { left: 140, top: 700, right: 340, bottom: 748 },
+    });
+  });
+
   it('returns null when rects fall outside all page boxes', () => {
     const res = resolveSelectionTarget([{ left: 10, top: 10, width: 50, height: 16 }], [box(100, 50, 400, 600)], [null]);
     expect(res).toBeNull();

@@ -5,7 +5,7 @@ import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { clampReaderScale, COMFORT_SCALE, computeFitPreviewTransform, computeFitWidthScale, PAGE_GAP } from '../lib/fitWidth';
 import { inkStrokeLayer } from '../lib/ink';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
-import { pageLayerOf } from '../lib/pdfTextSelection';
+import { extractColumnSelectionText, pageLayerOf } from '../lib/pdfTextSelection';
 import { viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
 import { cleanSelectedText } from '../lib/text';
@@ -180,8 +180,17 @@ export function PdfView() {
   const glide = useRef<{ top: number; left: number } | null>(null);
 
   const raf = useRef(0);
-  useEffect(() => () => cancelAnimationFrame(raf.current), []);
+  const readTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastAutoTransSigRef = useRef('');
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(raf.current);
+      clearTimeout(readTimerRef.current);
+    },
+    [],
+  );
   const onScroll = useCallback(() => {
+    clearTimeout(readTimerRef.current);
     if (useReader.getState().selection) setSelection(null);
     raf.current ||= requestAnimationFrame(() => {
       raf.current = 0;
@@ -457,6 +466,7 @@ export function PdfView() {
     if (st.inkTool !== 'none' || st.cropMode) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      lastAutoTransSigRef.current = '';
       setSelection(null);
       if (st.pinnedSelection) st.setPinnedSelection(null);
       return;
@@ -464,39 +474,59 @@ export function PdfView() {
     if (!sel.anchorNode || !viewerRef.current?.contains(sel.anchorNode)) return;
     // 跨页的选区在页面结构里会经过另一栏，只算开始选的那一栏
     const column = pageLayerOf(sel.anchorNode);
+    if (!column) return;
     // 刚按到另一栏、还没选出新的：这时两栏都可选，读到的会混在一起，等选完再读
-    if (column && column !== document.documentElement.dataset.selecting) return;
-    const text = cleanSelectedText(sel.toString());
-    const range = sel.getRangeAt(0);
+    if (column !== document.documentElement.dataset.selecting) return;
+    const text = cleanSelectedText(extractColumnSelectionText(sel, column, viewerRef.current));
+    const clientRects: DOMRect[] = [];
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const r = sel.getRangeAt(i);
+      if (!r.collapsed) clientRects.push(...r.getClientRects());
+    }
     const rectOf = (el: HTMLDivElement | null) => (el?.isConnected ? el.getBoundingClientRect() : null);
-    const boxesOf = (layer: InkTarget) => (column && column !== layer ? [] : sheets.current[layer].map(rectOf));
-    const target = text ? resolveSelectionTarget([...range.getClientRects()], boxesOf('original'), boxesOf('translated')) : null;
+    const boxesOf = (layer: InkTarget) => (column !== layer ? [] : sheets.current[layer].map(rectOf));
+    const target = text && clientRects.length ? resolveSelectionTarget(clientRects, boxesOf('original'), boxesOf('translated')) : null;
     if (!target) {
+      lastAutoTransSigRef.current = '';
       setSelection(null);
       return;
     }
     const { pageIndex, layer, rects, multiPage, bounds } = target;
     setSelection({ text, pageIndex, layer, rects, multiPage, anchor: { x: (bounds.left + bounds.right) / 2, y: bounds.top, bottom: bounds.bottom } });
-    if (useSettings.getState().selectionAction === 'auto-translate') st.startJob(text, 'translate', pageIndex, rects, layer);
+    if (useSettings.getState().selectionAction === 'auto-translate') {
+      const sig = `${column}:${pageIndex}:${multiPage}:${text}`;
+      if (lastAutoTransSigRef.current !== sig) {
+        lastAutoTransSigRef.current = sig;
+        st.startJob(text, 'translate', pageIndex, rects, layer);
+      }
+    }
   }, [setSelection]);
 
-  // 触屏上拖选区两头的把手不会触发 mouseup，只能听 selectionchange
+  const scheduleReadSelection = useCallback(
+    (delayMs: number) => {
+      clearTimeout(readTimerRef.current);
+      readTimerRef.current = setTimeout(() => {
+        readTimerRef.current = undefined;
+        readSelection();
+      }, delayMs);
+    },
+    [readSelection],
+  );
+
+  // 触屏上拖选区两头的把手不会触发 mouseup，只能听 selectionchange；与 touch 事件共用同一个防抖计时器
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const onChange = () => {
       if (!window.matchMedia('(pointer: coarse)').matches) return;
-      clearTimeout(timer);
-      timer = setTimeout(readSelection, 220);
+      scheduleReadSelection(220);
     };
     document.addEventListener('selectionchange', onChange);
     return () => {
-      clearTimeout(timer);
       document.removeEventListener('selectionchange', onChange);
     };
-  }, [readSelection]);
+  }, [scheduleReadSelection]);
 
   const readAfterTouch = () => {
-    if (!window.getSelection()?.isCollapsed) setTimeout(readSelection, 120);
+    if (!window.getSelection()?.isCollapsed) scheduleReadSelection(120);
   };
 
   return (
@@ -507,7 +537,9 @@ export function PdfView() {
         tabIndex={-1}
         data-ready={ready || undefined}
         onScroll={onScroll}
-        onMouseUp={() => setTimeout(readSelection, 10)}
+        onMouseUp={(e) => {
+          if (e.button === 0) scheduleReadSelection(10);
+        }}
         onTouchEnd={readAfterTouch}
         onTouchCancel={readAfterTouch}
       >
