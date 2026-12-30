@@ -21,6 +21,8 @@ export interface SelectionTarget {
   layer: InkTarget;
   rects: NRect[];
   multiPage: boolean;
+  /** Union of the client rects that fall on a page. */
+  bounds: { left: number; top: number; right: number; bottom: number };
 }
 
 /** Resolve which page layer a highlight note belongs to (legacy notes without `layer` belong to 'original'). */
@@ -220,6 +222,7 @@ export function resolveSelectionTarget(
   translatedBoxes: ReadonlyArray<ClientBox | null | undefined>,
 ): SelectionTarget | null {
   const byTarget = new Map<string, { pageIndex: number; layer: InkTarget; localRects: LocalRect[]; pageW: number; pageH: number }>();
+  const bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
   const layers: Array<{ layer: InkTarget; boxes: ReadonlyArray<ClientBox | null | undefined> }> = [
     { layer: 'original', boxes: originalBoxes },
     { layer: 'translated', boxes: translatedBoxes },
@@ -244,6 +247,10 @@ export function resolveSelectionTarget(
             height: r.height,
           });
           byTarget.set(key, entry);
+          bounds.left = Math.min(bounds.left, r.left);
+          bounds.top = Math.min(bounds.top, r.top);
+          bounds.right = Math.max(bounds.right, r.left + r.width);
+          bounds.bottom = Math.max(bounds.bottom, r.top + r.height);
           matched = true;
           break;
         }
@@ -259,5 +266,6 @@ export function resolveSelectionTarget(
     layer: best.layer,
     rects: mergeVisualSelectionRects(best.localRects, best.pageW, best.pageH),
     multiPage: byTarget.size > 1,
+    bounds,
   };
 }

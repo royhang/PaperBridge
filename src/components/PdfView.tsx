@@ -1,10 +1,11 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import '../styles/pdf.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { db, type InkStroke, type NoteRecord } from '../db/db';
+import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
 import { clampReaderScale, COMFORT_SCALE, computeFitPreviewTransform, computeFitWidthScale, PAGE_GAP } from '../lib/fitWidth';
 import { inkStrokeLayer } from '../lib/ink';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
+import { pageLayerOf } from '../lib/pdfTextSelection';
 import { viewerRootMargin } from '../lib/perf';
 import { noteLayer, resolveSelectionTarget } from '../lib/selection';
 import { cleanSelectedText } from '../lib/text';
@@ -461,17 +462,21 @@ export function PdfView() {
       return;
     }
     if (!sel.anchorNode || !viewerRef.current?.contains(sel.anchorNode)) return;
+    // 跨页的选区在页面结构里会经过另一栏，只算开始选的那一栏
+    const column = pageLayerOf(sel.anchorNode);
+    // 刚按到另一栏、还没选出新的：这时两栏都可选，读到的会混在一起，等选完再读
+    if (column && column !== document.documentElement.dataset.selecting) return;
     const text = cleanSelectedText(sel.toString());
     const range = sel.getRangeAt(0);
     const rectOf = (el: HTMLDivElement | null) => (el?.isConnected ? el.getBoundingClientRect() : null);
-    const target = text ? resolveSelectionTarget([...range.getClientRects()], sheets.current.original.map(rectOf), sheets.current.translated.map(rectOf)) : null;
+    const boxesOf = (layer: InkTarget) => (column && column !== layer ? [] : sheets.current[layer].map(rectOf));
+    const target = text ? resolveSelectionTarget([...range.getClientRects()], boxesOf('original'), boxesOf('translated')) : null;
     if (!target) {
       setSelection(null);
       return;
     }
-    const { pageIndex, layer, rects, multiPage } = target;
-    const box = range.getBoundingClientRect();
-    setSelection({ text, pageIndex, layer, rects, multiPage, anchor: { x: box.left + box.width / 2, y: box.top, bottom: box.bottom } });
+    const { pageIndex, layer, rects, multiPage, bounds } = target;
+    setSelection({ text, pageIndex, layer, rects, multiPage, anchor: { x: (bounds.left + bounds.right) / 2, y: bounds.top, bottom: bounds.bottom } });
     if (useSettings.getState().selectionAction === 'auto-translate') st.startJob(text, 'translate', pageIndex, rects, layer);
   }, [setSelection]);
 
@@ -490,6 +495,10 @@ export function PdfView() {
     };
   }, [readSelection]);
 
+  const readAfterTouch = () => {
+    if (!window.getSelection()?.isCollapsed) setTimeout(readSelection, 120);
+  };
+
   return (
     <>
       <div
@@ -499,9 +508,8 @@ export function PdfView() {
         data-ready={ready || undefined}
         onScroll={onScroll}
         onMouseUp={() => setTimeout(readSelection, 10)}
-        onTouchEnd={() => {
-          if (!window.getSelection()?.isCollapsed) setTimeout(readSelection, 120);
-        }}
+        onTouchEnd={readAfterTouch}
+        onTouchCancel={readAfterTouch}
       >
         <div className="pages" ref={pagesRef}>
           {sizes.map((size, i) => {

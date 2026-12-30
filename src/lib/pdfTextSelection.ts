@@ -6,6 +6,7 @@
  * Android WebView, and Chromium < 148.
  */
 
+import type { InkTarget } from '../db/db';
 import { reorderTextLayerDom } from './pdfTextOrder';
 import { mergeVisualSelectionRects, type LocalRect } from './selection';
 
@@ -56,6 +57,24 @@ export function isNativePdfSelectionBrowser(
   const verStr = chromiumBrand ?? /\bChrome\/(\d+)\b/.exec(ua)?.[1];
   const ver = verStr ? Number.parseInt(verStr, 10) : Number.NaN;
   return Number.isFinite(ver) && ver >= 148;
+}
+
+/** Which column of the dual view a node sits in, or null outside the pages. */
+export function pageLayerOf(node: Node | null | undefined): InkTarget | null {
+  const el = node instanceof Element ? node : node?.parentElement;
+  const page = el?.closest('.page');
+  if (!page) return null;
+  return page.classList.contains('page-trans') ? 'translated' : 'original';
+}
+
+/**
+ * Keep a selection in the column it started in. Rows alternate original and translated pages in the DOM, so a range
+ * across pages also covers the other column; pdf.css makes that column unselectable while this attribute is set.
+ */
+function lockColumn(layer: InkTarget | null) {
+  const root = document.documentElement;
+  if (layer) root.dataset.selecting = layer;
+  else delete root.dataset.selecting;
 }
 
 function resetLayer(endDiv: HTMLElement, textLayerDiv: HTMLElement) {
@@ -159,8 +178,11 @@ function enableGlobalListeners() {
 
   document.addEventListener(
     'pointerdown',
-    () => {
+    (e) => {
       isPointerDown = true;
+      // The locked column can't start a selection, so release it when the next one begins there.
+      const layer = e.button === 0 ? pageLayerOf(e.target as Node) : null;
+      if (layer && layer !== document.documentElement.dataset.selecting) lockColumn(null);
     },
     { signal },
   );
@@ -169,9 +191,12 @@ function enableGlobalListeners() {
     () => {
       isPointerDown = false;
       resetAllLayers();
+      lockColumn(pageLayerOf(document.getSelection()?.anchorNode));
     },
     { signal },
   );
+  // A touch that turns into scrolling keeps the current selection.
+  document.addEventListener('pointercancel', () => lockColumn(pageLayerOf(document.getSelection()?.anchorNode)), { signal });
   window.addEventListener(
     'blur',
     () => {
@@ -192,6 +217,8 @@ function enableGlobalListeners() {
     'selectionchange',
     () => {
       const selection = document.getSelection();
+      const column = pageLayerOf(selection?.anchorNode);
+      lockColumn(column);
       if (!selection || selection.rangeCount === 0) {
         clearAllSelectionVisuals();
         resetAllLayers();
@@ -203,7 +230,7 @@ function enableGlobalListeners() {
         const range = selection.getRangeAt(i);
         if (range.collapsed && !isPointerDown) continue;
         for (const layer of textLayers.keys()) {
-          if (!active.has(layer) && range.intersectsNode(layer)) {
+          if (!active.has(layer) && (!column || pageLayerOf(layer) === column) && range.intersectsNode(layer)) {
             active.add(layer);
           }
         }
@@ -259,7 +286,7 @@ function enableGlobalListeners() {
 
       const anchorEl = anchor instanceof HTMLElement ? anchor : anchor?.parentElement ?? null;
       const parentTextLayer = anchorEl?.parentElement?.closest('.textLayer') as HTMLElement | null;
-      if (!parentTextLayer || !anchorEl?.parentElement) return;
+      if (!parentTextLayer || !active.has(parentTextLayer) || !anchorEl?.parentElement) return;
       const entry = textLayers.get(parentTextLayer);
       const endDiv = entry?.endDiv;
       if (!endDiv || endDiv === anchorEl) return;

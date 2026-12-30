@@ -206,6 +206,13 @@
     -webkit-user-select: text;
   }
 
+  /* 从哪一栏开始选，另一栏就不可选，见 lib/pdfTextSelection.ts。pdf.js 给每个字块单独设了可选，所以连字块一起写 */
+  [data-selecting='original'] .page-trans :is(.textLayer, .textLayer *),
+  [data-selecting='translated'] .page:not(.page-trans) :is(.textLayer, .textLayer *) {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
   /* pdf.js 用系统的选中色，很重；这里换成主题的。画成连续色带时（custom-sel），自带的就不要了 */
   .page .textLayer :is(span, br)::selection,
   .page .textLayer::selection {
