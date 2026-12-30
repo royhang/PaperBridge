@@ -411,6 +411,39 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('paperbridge:lan-status', () => lan.getStatus());
   ipcMain.handle('paperbridge:lan-configure', (_event, opts) => lan.configure(opts));
+  ipcMain.handle('paperbridge:capture-rect', async (event, rect) => {
+    const targetWin = BrowserWindow.fromWebContents(event.sender);
+    if (!targetWin || targetWin.isDestroyed()) throw new Error('窗口不可用');
+    if (
+      !rect ||
+      typeof rect !== 'object' ||
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width <= 0 ||
+      rect.height <= 0
+    ) {
+      throw new Error('截图区域参数无效');
+    }
+    const [contentW, contentH] = targetWin.getContentSize();
+    const zoom = event.sender.getZoomFactor?.() || 1;
+    const x0 = Math.max(0, Math.floor(rect.x * zoom));
+    const y0 = Math.max(0, Math.floor(rect.y * zoom));
+    const x1 = Math.min(contentW, Math.ceil((rect.x + rect.width) * zoom));
+    const y1 = Math.min(contentH, Math.ceil((rect.y + rect.height) * zoom));
+    if (x1 <= x0 || y1 <= y0) throw new Error('截图区域超出窗口范围');
+    const width = x1 - x0;
+    const height = y1 - y0;
+    const image = await targetWin.webContents.capturePage({ x: x0, y: y0, width, height });
+    const size = image.getSize();
+    if (size.width <= 0 || size.height <= 0) throw new Error('截图为空');
+    return {
+      dataUrl: `data:image/png;base64,${image.toPNG().toString('base64')}`,
+      width: size.width,
+      height: size.height,
+    };
+  });
   ipcMain.on('paperbridge:ready', () => {
     rendererReady = true;
     flushFiles();

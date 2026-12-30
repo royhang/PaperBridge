@@ -152,7 +152,7 @@ function MoreMenu({ open, onClose, anchor }: { open: boolean; onClose: () => voi
         )}
       </div>
       <MenuItem icon="crop" checked={cropMode} onSelect={r.toggleCropMode}>
-        框选图表提问
+        框选截图提问（论文 / 右侧栏）
       </MenuItem>
       <MenuItem icon="maximize" checked={focusMode} onSelect={() => setImmersed(!focusMode)}>
         沉浸阅读

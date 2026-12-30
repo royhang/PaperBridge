@@ -37,9 +37,11 @@ export interface PinnedSelection {
   rects: NRect[];
 }
 
+export type CropTarget = InkTarget | 'side';
+
 export interface CropDraft {
   pageIndex: number;
-  layer: InkTarget;
+  layer: CropTarget;
   rect: NRect;
 }
 
@@ -326,6 +328,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       sideTab: target,
       sideOpen: true,
       pinnedSelection: pin ?? s.pinnedSelection,
+      cropDraft: s.cropDraft?.layer === 'side' ? null : s.cropDraft,
     })),
   handoffImageToChat: (image, prompt = '', autoSend = false) =>
     set({
@@ -401,7 +404,12 @@ export const useReader = create<ReaderStore>()((set) => ({
   setSideResizing: (sideResizing) => set({ sideResizing }),
   applyFitScale: (scale) => set({ scale: clampReaderScale(scale) }),
   setCurrentPage: (currentPage) => set({ currentPage }),
-  setSideTab: (sideTab) => set({ sideTab, sideOpen: true }),
+  setSideTab: (sideTab) =>
+    set((s) => ({
+      sideTab,
+      sideOpen: true,
+      cropDraft: s.cropDraft?.layer === 'side' ? null : s.cropDraft,
+    })),
   toggleSide: () => set((s) => ({ sideOpen: !s.sideOpen })),
   setSelection: (selection) => set({ selection }),
   setPinnedSelection: (pinnedSelection) => set({ pinnedSelection }),
@@ -411,6 +419,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       sideTab: 'translate',
       sideOpen: true,
       pinnedSelection: pageIndex !== undefined && rects?.length ? { pageIndex, rects, layer } : s.pinnedSelection,
+      cropDraft: s.cropDraft?.layer === 'side' ? null : s.cropDraft,
     })),
   setFocusParagraph: (focusParagraph) => set({ focusParagraph }),
   scrollTo: (pageIndex, y) => set({ scrollTarget: { pageIndex, y, nonce: ++scrollSeq } }),

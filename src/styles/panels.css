@@ -1,5 +1,14 @@
 /* 右栏：翻译、对照、问答、笔记、术语 */
 @layer app {
+  .side-body {
+    position: relative;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
   .panel {
     display: flex;
     flex: 1;

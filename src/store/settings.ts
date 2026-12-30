@@ -48,7 +48,7 @@ Rules:
 
 /** Migrate the legacy strict-only default chat prompt without clobbering user customizations. */
 export function normalizeChatSystem(tpl: string): string {
-  return tpl.trim() === LEGACY_CHAT_SYSTEM ? DEFAULT_PROMPTS.chatSystem : tpl;
+  return typeof tpl === 'string' && tpl.trim() === LEGACY_CHAT_SYSTEM ? DEFAULT_PROMPTS.chatSystem : typeof tpl === 'string' ? tpl : DEFAULT_PROMPTS.chatSystem;
 }
 
 export interface Settings {
@@ -74,9 +74,9 @@ export interface Settings {
   prompts: PromptTemplates;
   /** Q&A answering mode: extended (paper + domain knowledge, default) or strict (paper text only). */
   chatMode: ChatMode;
-  /** Q&A paper context strategy: smart (BM25 + reading window, default), full (entire PDF), or none (quotes only). */
+  /** Q&A paper context strategy: full (entire PDF with smart fallback, default), smart (BM25 + reading window), or none (quotes only). */
   chatContextMode: ChatContextMode;
-  /** Q&A memory compaction strategy: instant (zero-LLM local compiler, default) or llm (background summarization). */
+  /** Q&A memory compaction strategy: llm (background summarization, default) or instant (zero-LLM local compiler). */
   chatCompactionMode: ChatCompactionMode;
   readerFontSize: number;
   /** extract the paper's key terms into its glossary before a fresh full-text translation */
@@ -123,8 +123,8 @@ export const useSettings = create<SettingsStore>()(
       batchSize: 6,
       prompts: DEFAULT_PROMPTS,
       chatMode: 'extended',
-      chatContextMode: 'smart',
-      chatCompactionMode: 'instant',
+      chatContextMode: 'full',
+      chatCompactionMode: 'llm',
       readerFontSize: 15,
       autoTerms: true,
       tagColors: {},
@@ -166,7 +166,18 @@ export const useSettings = create<SettingsStore>()(
     }),
     {
       name: 'paperbridge-settings',
-      version: 1,
+      version: 2,
+      migrate: (persisted, version) => {
+        const p = (persisted ?? {}) as Partial<Settings>;
+        if (version < 2) {
+          return {
+            ...p,
+            chatContextMode: p.chatContextMode === 'none' ? 'none' : 'full',
+            chatCompactionMode: 'llm',
+          };
+        }
+        return p;
+      },
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<Settings>;
         const mergedPrompts = { ...DEFAULT_PROMPTS, ...(p.prompts ?? {}) };
@@ -178,8 +189,8 @@ export const useSettings = create<SettingsStore>()(
           pdfTheme: p.pdfTheme ?? current.pdfTheme,
           look: readLook(p.look),
           chatMode: p.chatMode === 'strict' ? 'strict' : 'extended',
-          chatContextMode: p.chatContextMode === 'full' || p.chatContextMode === 'none' ? p.chatContextMode : 'smart',
-          chatCompactionMode: p.chatCompactionMode === 'llm' ? 'llm' : 'instant',
+          chatContextMode: p.chatContextMode === 'smart' || p.chatContextMode === 'none' ? p.chatContextMode : 'full',
+          chatCompactionMode: p.chatCompactionMode === 'instant' ? 'instant' : 'llm',
           prompts: mergedPrompts,
         };
       },

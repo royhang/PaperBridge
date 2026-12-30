@@ -75,18 +75,18 @@ export function TranslateSection() {
         </label>
         <label className="field">
           <span>正文上下文策略</span>
-          <select className="select" value={s.chatContextMode ?? 'smart'} onChange={(e) => s.set({ chatContextMode: e.target.value as typeof s.chatContextMode })}>
+          <select className="select" value={s.chatContextMode ?? 'full'} onChange={(e) => s.set({ chatContextMode: e.target.value as typeof s.chatContextMode })}>
+            <option value="full">附带全文（默认，支持前缀缓存推荐，超长时自动检索）</option>
             <option value="smart">智能检索相关页面（节省 Token）</option>
-            <option value="full">附带全文（支持前缀缓存推荐，超长时自动检索）</option>
             <option value="none">仅引用与对话上下文</option>
           </select>
-          <span className="hint">「智能检索」适合无前缀缓存接口；「附带全文」保持前缀稳定并分段压缩历史，支持前缀缓存的 API 命中率更高。</span>
+          <span className="hint">「附带全文」保持前缀稳定并分段压缩历史，支持前缀缓存的 API 命中率更高；超长时自动回退至智能检索。</span>
         </label>
         <label className="field">
           <span>长对话记忆压缩</span>
-          <select className="select" value={s.chatCompactionMode} onChange={(e) => s.set({ chatCompactionMode: e.target.value as typeof s.chatCompactionMode })}>
+          <select className="select" value={s.chatCompactionMode ?? 'llm'} onChange={(e) => s.set({ chatCompactionMode: e.target.value as typeof s.chatCompactionMode })}>
+            <option value="llm">智能摘要（默认，后台调用模型提炼）</option>
             <option value="instant">本地极速压缩（零额外模型调用）</option>
-            <option value="llm">智能摘要（后台调用模型提炼）</option>
           </select>
           <span className="hint">仅影响发送给模型的上下文，完整对话记录始终保留。</span>
         </label>

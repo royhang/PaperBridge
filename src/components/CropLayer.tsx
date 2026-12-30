@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
-import type { InkTarget, NRect } from '../db/db';
+import type { NRect } from '../db/db';
 import {
   CROP_BOX_COLORS,
   type CropAnnotationBox,
@@ -11,15 +11,16 @@ import {
   normalizeSubRectInCrop,
 } from '../lib/chatImage';
 import type { PDFDocumentProxy } from '../pdf/loader';
-import { useReader } from '../store/reader';
+import { useReader, type CropTarget } from '../store/reader';
 import { Icon } from '../ui/Icon';
 
 interface CropLayerProps {
   pdf?: PDFDocumentProxy;
   pageIndex: number;
-  layer: InkTarget;
+  layer: CropTarget;
   disabled?: boolean;
-  canvasHolderRef: React.RefObject<HTMLDivElement | null>;
+  canvasHolderRef?: React.RefObject<HTMLDivElement | null>;
+  domRootRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 interface DragState {
@@ -31,7 +32,7 @@ interface DragState {
   cropRect?: NRect;
 }
 
-export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabled = false, canvasHolderRef }: CropLayerProps) {
+export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabled = false, canvasHolderRef, domRootRef }: CropLayerProps) {
   const cropMode = useReader((s) => s.cropMode);
   const cropDraft = useReader((s) => s.cropDraft);
   const setCropMode = useReader((s) => s.setCropMode);
@@ -41,12 +42,15 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
   const layerRef = useRef<HTMLDivElement>(null);
   const dragStartRef = useRef<DragState | null>(null);
   const activePointerRef = useRef<number | null>(null);
+  const captureSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const [dragRect, setDragRect] = useState<NRect | null>(null);
   const [annotateMode, setAnnotateMode] = useState(false);
   const [boxColor, setBoxColor] = useState<string>(CROP_BOX_COLORS[0].hex);
   const [boxes, setBoxes] = useState<CropAnnotationBox[]>([]);
   const [dragBox, setDragBox] = useState<CropAnnotationBox | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [hideForCapture, setHideForCapture] = useState(false);
   const [error, setError] = useState('');
 
   const active = cropMode && !disabled;
@@ -55,13 +59,24 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
   const committedRect = pageDraft && !dragRect ? pageDraft : null;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      captureSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!active) {
+      captureSeqRef.current += 1;
       dragStartRef.current = null;
       activePointerRef.current = null;
       setDragRect(null);
       setDragBox(null);
       setBoxes([]);
       setAnnotateMode(false);
+      setHideForCapture(false);
+      setCapturing(false);
       setError('');
     }
   }, [active]);
@@ -144,16 +159,52 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
 
   const sendCrop = async (rect: NRect, prompt: string, autoSend: boolean) => {
     if (capturing) return;
+    const seq = ++captureSeqRef.current;
+    const originDocId = useReader.getState().docId;
     setCapturing(true);
     setError('');
     try {
-      const sourceCanvas = canvasHolderRef.current?.querySelector('canvas') ?? null;
-      const img = await capturePdfRegion({ pdf, pageIndex, layer, rect, sourceCanvas, annotations: boxes });
+      let img;
+      if (layer === 'side') {
+        const rootEl = domRootRef?.current;
+        if (!rootEl) throw new Error('右侧栏区域尚未渲染完成，请稍候再试');
+        const { captureDomRegion } = await import('../lib/domCapture');
+        img = await captureDomRegion({
+          rootEl,
+          rect,
+          annotations: boxes,
+          onHideOverlay: setHideForCapture,
+        });
+      } else {
+        const sourceCanvas = canvasHolderRef?.current?.querySelector('canvas') ?? null;
+        img = await capturePdfRegion({ pdf, pageIndex, layer, rect, sourceCanvas, annotations: boxes });
+      }
+      if (!mountedRef.current || captureSeqRef.current !== seq || useReader.getState().docId !== originDocId || !useReader.getState().cropMode) {
+        return;
+      }
       handoffImageToChat(img, prompt, autoSend);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && captureSeqRef.current === seq) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setCapturing(false);
+      if (mountedRef.current && captureSeqRef.current === seq) {
+        setHideForCapture(false);
+        setCapturing(false);
+      }
+    }
+  };
+
+  const forwardWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (layer !== 'side') return;
+    const rootEl = domRootRef?.current;
+    if (!rootEl) return;
+    const scroller = rootEl.querySelector<HTMLElement>('.panel:not([hidden]) .panel-body.scroll');
+    if (scroller) {
+      const mulY = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? scroller.clientHeight : 1;
+      const mulX = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? scroller.clientWidth : 1;
+      scroller.scrollTop += e.deltaY * mulY;
+      scroller.scrollLeft += e.deltaX * mulX;
     }
   };
 
@@ -199,21 +250,43 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
     setDragRect(normalizeCropRect(start.x, start.y, at.x, at.y, at.w, at.h).rect);
   };
 
-  // Position the action bar right below the selection unless it would fall near the bottom edge.
-  const showAbove = committedRect ? committedRect.y + committedRect.h > 0.78 && committedRect.y > 0.16 : false;
+  // Position the action bar below or above the selection when space allows;
+  // otherwise keep it anchored inside the bottom edge so it is never clipped out of reach.
+  const panelH = layerRef.current?.getBoundingClientRect().height || 0;
+  const minBarPx = layer === 'side' ? 92 : 108;
+  const belowSpace = committedRect && panelH > 0 ? (1 - (committedRect.y + committedRect.h)) * panelH : Infinity;
+  const aboveSpace = committedRect && panelH > 0 ? committedRect.y * panelH : Infinity;
+  const nearBottom = committedRect ? (panelH > 0 ? belowSpace < minBarPx : committedRect.y + committedRect.h > 0.78) : false;
+  const canShowAbove = committedRect ? (panelH > 0 ? aboveSpace >= minBarPx : committedRect.y > 0.16) : false;
+  const tallSpan = Boolean(committedRect && nearBottom && !canShowAbove);
+  const showAbove = Boolean(nearBottom && canShowAbove);
   const centerX = committedRect ? committedRect.x + committedRect.w / 2 : 0.5;
   const align = centerX < 0.28 ? ' align-left' : centerX > 0.72 ? ' align-right' : '';
   const actionStyle: CSSProperties | undefined = committedRect
     ? {
-        top: `${(showAbove ? committedRect.y : committedRect.y + committedRect.h) * 100}%`,
-        ...(align === ' align-left' ? { left: 'calc(var(--cut-l) + 8px)' } : align ? { right: 'calc(var(--cut-r) + 8px)' } : { left: `${centerX * 100}%` }),
+        top: tallSpan
+          ? 'calc(100% - 10px)'
+          : `${(showAbove ? committedRect.y : committedRect.y + committedRect.h) * 100}%`,
+        ...(align === ' align-left'
+          ? { left: 'calc(var(--cut-l, 0px) + 8px)' }
+          : align
+            ? { right: 'calc(var(--cut-r, 0px) + 8px)' }
+            : { left: `${centerX * 100}%` }),
       }
     : undefined;
   const at = (r: NRect): CSSProperties => ({ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` });
 
   return (
-    <div className="crop-layer">
-      <div ref={layerRef} className="crop-hit" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag}>
+    <div className="crop-layer" data-capturing={hideForCapture || undefined}>
+      <div
+        ref={layerRef}
+        className="crop-hit"
+        onPointerDown={startDrag}
+        onPointerMove={moveDrag}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
+        onWheel={forwardWheel}
+      >
         {displayRect && (
           <div className={`crop-rect${isAnnotating ? ' annotating' : ''}`} style={at(displayRect)}>
             {committedRect && boxes.map((b, i) => <div key={i} className="crop-box-mark" style={{ ...at(b), '--box': b.color } as CSSProperties} />)}
@@ -222,13 +295,14 @@ export const CropLayer = memo(function CropLayer({ pdf, pageIndex, layer, disabl
         )}
       </div>
       {committedRect && (
-        <div className={`crop-actions${showAbove ? ' above' : ''}${align}`} style={actionStyle}>
+        <div className={`crop-actions${showAbove || tallSpan ? ' above' : ''}${align}`} style={actionStyle}>
           <div className="line wrap">
-            {FIGURE_QUICK_PROMPTS.map((q) => (
-              <button key={q.label} type="button" className="btn sm" disabled={capturing} onClick={() => void sendCrop(committedRect, q.prompt, true)}>
-                {q.label}
-              </button>
-            ))}
+            {layer !== 'side' &&
+              FIGURE_QUICK_PROMPTS.map((q) => (
+                <button key={q.label} type="button" className="btn sm" disabled={capturing} onClick={() => void sendCrop(committedRect, q.prompt, true)}>
+                  {q.label}
+                </button>
+              ))}
             <button type="button" className="btn sm primary" disabled={capturing} data-tip="将截图附带至问答输入框" onClick={() => void sendCrop(committedRect, '', false)}>
               {capturing && <span className="spin" />}
               发到问答

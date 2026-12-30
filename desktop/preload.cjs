@@ -33,4 +33,6 @@ contextBridge.exposeInMainWorld('paperbridgeDesktop', {
     getStatus: () => ipcRenderer.invoke('paperbridge:lan-status'),
     configure: (opts) => ipcRenderer.invoke('paperbridge:lan-configure', opts),
   },
+  /** Capture a CSS-pixel viewport rectangle of the current window as PNG data URL (desktop only) */
+  captureRect: (rect) => ipcRenderer.invoke('paperbridge:capture-rect', rect),
 });

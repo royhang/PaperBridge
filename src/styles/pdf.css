@@ -269,17 +269,21 @@
     filter: invert(1) hue-rotate(180deg);
   }
 
-  /* 框选图表 */
+  /* 框选图表 / 右侧栏 */
   .crop-layer {
     position: absolute;
     z-index: 14;
     inset: 0;
   }
 
+  .crop-layer[data-capturing] {
+    visibility: hidden;
+  }
+
   .crop-hit {
     position: absolute;
     inset: 0;
-    clip-path: inset(var(--cut-t) var(--cut-r) var(--cut-b) var(--cut-l));
+    clip-path: inset(var(--cut-t, 0px) var(--cut-r, 0px) var(--cut-b, 0px) var(--cut-l, 0px));
     cursor: crosshair;
     touch-action: none;
     pointer-events: auto;
@@ -315,7 +319,7 @@
     flex-direction: column;
     gap: 6px;
     width: max-content;
-    max-width: min(94%, 520px);
+    max-width: min(calc(100% - 16px), 520px);
     padding: 6px;
     border-radius: calc(var(--r-ctl) + 6px);
     background-color: var(--pop);

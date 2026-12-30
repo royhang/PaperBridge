@@ -381,7 +381,7 @@ export function formatChatErrorWithVisionHint(message: string, hasImages: boolea
   return `${message}\n提示：当前问答模型可能不支持图片输入，请在「设置 → API 服务」中将问答模型切换为支持视觉的模型（如 GPT-4o / Claude / Gemini / Qwen-VL）。`;
 }
 
-function canvasToChatImage(
+export function canvasToChatImage(
   canvas: HTMLCanvasElement,
   meta?: Omit<ChatImage, 'mimeType' | 'data' | 'width' | 'height'>,
 ): ChatImage {

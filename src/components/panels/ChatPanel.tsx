@@ -229,8 +229,8 @@ export function ChatPanel() {
   const docActive = useTabs((s) => s.active.kind === 'doc' && s.active.docId === docId);
   const chatVisible = docActive && sideOpen && sideTab === 'chat';
   const chatMode = useSettings((s) => s.chatMode);
-  const chatContextMode = useSettings((s) => s.chatContextMode ?? 'smart');
-  const chatCompactionMode = useSettings((s) => s.chatCompactionMode);
+  const chatContextMode = useSettings((s) => s.chatContextMode ?? 'full');
+  const chatCompactionMode = useSettings((s) => s.chatCompactionMode ?? 'llm');
   const cropMode = useReader((s) => s.cropMode);
   const toggleCropMode = useReader((s) => s.toggleCropMode);
   const chatsResult = useLiveQuery(
@@ -828,9 +828,9 @@ export function ChatPanel() {
     ) => {
       const s = useSettings.getState();
       const plan = evaluateCompactionPlan(fullMessages, prevCovered, {
-        mode: s.chatCompactionMode,
+        mode: s.chatCompactionMode ?? 'llm',
         manual,
-        cacheFriendly: cacheFriendlyOverride ?? s.chatContextMode === 'full',
+        cacheFriendly: cacheFriendlyOverride ?? (s.chatContextMode ?? 'full') === 'full',
       });
       if (!plan.shouldCompact) return;
       const slice = fullMessages.slice(prevCovered, plan.targetCoveredCount);
@@ -1439,7 +1439,7 @@ export function ChatPanel() {
             }}
           />
           <div>
-            <button type="button" className="tool" aria-label="框选图表提问" data-tip="框选图表提问，也可以直接粘贴截图" aria-pressed={cropMode} disabled={!pdf || busy} onClick={toggleCropMode}>
+            <button type="button" className="tool" aria-label="框选截图提问" data-tip="框选截图提问（支持论文与右侧栏），也可直接粘贴截图" aria-pressed={cropMode} disabled={!pdf || busy} onClick={toggleCropMode}>
               <Icon name="crop" />
             </button>
             {busy ? (

@@ -71,6 +71,35 @@ describe('CropLayer & MarkdownBody render safety', () => {
     }
   });
 
+  it('renders right-sidebar CropLayer compactly without PDF figure quick prompt buttons', () => {
+    mockState.cropMode = true;
+    mockState.cropDraft = null;
+    const emptyHtml = renderToStaticMarkup(
+      <CropLayer pageIndex={-1} layer="side" domRootRef={createRef<HTMLDivElement>()} />,
+    );
+    expect(emptyHtml).toContain('crop-layer');
+    expect(emptyHtml).not.toContain('crop-actions');
+
+    mockState.cropDraft = { pageIndex: -1, layer: 'side', rect: { x: 0.1, y: 0.2, w: 0.7, h: 0.3 } };
+    const html = renderToStaticMarkup(
+      <CropLayer pageIndex={-1} layer="side" domRootRef={createRef<HTMLDivElement>()} />,
+    );
+    expect(html).toContain('发到问答');
+    expect(html).toContain('画框');
+    expect(html).toContain('取消框选并退出');
+    expect(html).not.toContain('解释架构');
+    expect(html).not.toContain('分析实验表');
+    expect(html).not.toContain('解读曲线趋势');
+
+    // Tall selection spanning nearly full height keeps toolbar inside the bottom edge
+    mockState.cropDraft = { pageIndex: -1, layer: 'side', rect: { x: 0.1, y: 0.02, w: 0.8, h: 0.96 } };
+    const tallHtml = renderToStaticMarkup(
+      <CropLayer pageIndex={-1} layer="side" domRootRef={createRef<HTMLDivElement>()} />,
+    );
+    expect(tallHtml).toContain('calc(100% - 10px)');
+    expect(tallHtml).toContain('crop-actions above');
+  });
+
   it('wraps GFM tables in .md-table-wrap without leaking node attribute and renders KaTeX math in MarkdownBody', () => {
     const md = [
       'Inline math: $E=mc^2$ and bracket math: \\[x^2 + 1\\]',

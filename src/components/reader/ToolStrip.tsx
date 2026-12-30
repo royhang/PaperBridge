@@ -75,7 +75,7 @@ export function ToolStrip() {
             <Icon name={t.icon} on={inkTool === t.id} />
           </button>
         ))}
-        <button type="button" className="tool" aria-label="框选图表提问" data-tip="框选图表提问" aria-pressed={cropMode} onClick={toggleCropMode}>
+        <button type="button" className="tool" aria-label="框选截图提问" data-tip="框选截图提问（支持论文与右侧栏）" aria-pressed={cropMode} onClick={toggleCropMode}>
           <Icon name="crop" />
         </button>
       </div>

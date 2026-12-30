@@ -36,6 +36,8 @@ export interface DesktopBridge {
     getStatus: () => Promise<LanShareStatus>;
     configure: (opts: { enabled?: boolean; port?: number; resetInviteCode?: boolean }) => Promise<LanShareStatus>;
   };
+  /** Native viewport rectangle capture as PNG data URL (desktop Electron only) */
+  captureRect?: (rect: { x: number; y: number; width: number; height: number }) => Promise<{ dataUrl: string; width: number; height: number }>;
   /** Native file save to Downloads (used by Android APK where blob: <a download> is unsupported) */
   saveFile?: (filename: string, data: Uint8Array, mimeType: string) => boolean;
   /** 外壳跟着主题换色 */
