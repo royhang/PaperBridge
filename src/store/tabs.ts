@@ -11,6 +11,8 @@ export interface OpenTab {
   title: string;
   /** Last remembered 0-based page index for this tab. */
   page?: number;
+  /** Last remembered side panel tab for this tab. */
+  sideTab?: SideTab;
 }
 
 export type ActiveView =

@@ -1,7 +1,8 @@
 import Dexie, { type EntityTable } from 'dexie';
 import { sha256HexAsync } from '../lib/sha256';
 import type { Paragraph } from '../pdf/types';
-import type { ChatMessage } from '../providers/types';
+import type { SubSessionSeed } from '../lib/chatContext';
+import type { ChatImage, ChatMessage } from '../providers/types';
 import type { MetaSource, PaperMeta } from '../library/types';
 
 export type ReadStatus = 'unread' | 'reading' | 'done';
@@ -134,6 +135,31 @@ export interface ChatRecord {
   pinnedRules?: string;
 }
 
+export interface SubSessionBackState {
+  scrollTop: number;
+  input: string;
+  images: ChatImage[];
+}
+
+export interface SubSessionFrame {
+  id: string;
+  seed: SubSessionSeed;
+  messages: ChatMessage[];
+  /** 上一层离开时的样子，退出时放回去 */
+  back: SubSessionBackState;
+}
+
+export interface SubSessionRecord {
+  /** `${docId}:${chatId}` — one active local sub-session stack per (doc, chat) */
+  chatKey: string;
+  docId: string;
+  chatId: string;
+  stack: SubSessionFrame[];
+  /** Monotonic stack-shape revision for cross-tab optimistic concurrency checks. */
+  revision?: number;
+  updatedAt: number;
+}
+
 /** Normalized point [x (0..1), y (0..1), pressure (0..1)] for Apple Pencil / stylus ink. */
 export type InkPoint = [number, number, number];
 export type InkKind = 'pen' | 'highlighter';
@@ -162,6 +188,7 @@ export class PaperDB extends Dexie {
   notes!: EntityTable<NoteRecord, 'id'>;
   inks!: EntityTable<InkStroke, 'id'>;
   chats!: EntityTable<ChatRecord, 'id'>;
+  subSessions!: EntityTable<SubSessionRecord, 'chatKey'>;
   collections!: EntityTable<Collection, 'id'>;
   doctext!: EntityTable<DocText, 'docId'>;
 
@@ -199,6 +226,9 @@ export class PaperDB extends Dexie {
       );
     this.version(3).stores({
       inks: 'id, docId, [docId+pageIndex]',
+    });
+    this.version(4).stores({
+      subSessions: 'chatKey, docId, chatId, updatedAt',
     });
   }
 }
@@ -308,7 +338,7 @@ export async function sha256Hex(data: ArrayBuffer | string): Promise<string> {
 
 /** 彻底删除回收站里的一篇，连同它的一切。看它还在不在回收站和删它是同一个事务，刚好被放回的不会误删。返回删了没有。 */
 export async function deleteDocument(docId: string): Promise<boolean> {
-  return db.transaction('rw', [db.docs, db.blobs, db.translations, db.paragraphs, db.notes, db.inks, db.chats, db.glossary, db.doctext], async () => {
+  return db.transaction('rw', [db.docs, db.blobs, db.translations, db.paragraphs, db.notes, db.inks, db.chats, db.subSessions, db.glossary, db.doctext], async () => {
     if (!(await db.docs.get(docId))?.deletedAt) return false;
     await db.doctext.delete(docId);
     await db.docs.delete(docId);
@@ -318,6 +348,7 @@ export async function deleteDocument(docId: string): Promise<boolean> {
     await db.notes.where('docId').equals(docId).delete();
     await db.inks.where('docId').equals(docId).delete();
     await db.chats.where('docId').equals(docId).delete();
+    await db.subSessions.where('docId').equals(docId).delete();
     await db.glossary.where('scope').equals(docId).delete();
     return true;
   });

@@ -25,6 +25,8 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
   const [loadMsg, setLoadMsg] = useState('');
   const pdf = useReader((s) => (s.docId === docId ? s.pdf : null));
   const title = useReader((s) => (s.docId === docId ? s.title : ''));
+  const readerDocId = useReader((s) => s.docId);
+  const readerSideTab = useReader((s) => s.sideTab);
   const fullTextError = useReader((s) => (s.docId === docId ? s.fullTextError : ''));
   const pendingPage = useTabs((s) => (s.pendingPage?.docId === docId ? s.pendingPage : null));
 
@@ -99,6 +101,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         isNarrowScreen: window.innerWidth < 760,
       });
       const stNow = useReader.getState();
+      const savedSideTab = useTabs.getState().tabs.find((t) => t.docId === docId)?.sideTab;
       const snap = baseSnap
         ? live
           ? { ...baseSnap, pageStates: live.pageStates, pageDiags: live.pageDiags, paraStates: live.paraStates }
@@ -109,7 +112,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
               scale: stNow.scale,
               fit: stNow.fit,
               viewMode: initialViewMode,
-              sideTab: stNow.sideTab,
+              sideTab: savedSideTab ?? stNow.sideTab,
               sideOpen: stNow.sideOpen,
               pageStates: live.pageStates,
               pageDiags: live.pageDiags,
@@ -117,7 +120,7 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
               transVersion: stNow.transVersion,
             }
           : undefined;
-      stNow.open(docId, doc.title, loaded, clamped, snap, initialViewMode);
+      stNow.open(docId, doc.title, loaded, clamped, snap, initialViewMode, savedSideTab);
       useTabs.getState().updateTab(docId, { title: doc.title, page: clamped });
       if (useTabs.getState().active.kind === 'doc') document.title = `${doc.title} · PaperBridge`;
       const openedAt = Date.now();
@@ -163,6 +166,15 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
       useReader.getState().scrollTo(Math.max(0, Math.min(p - 1, pdf.numPages - 1)));
     }
   }, [pendingPage, pdf, docId]);
+
+  // Persist the active side panel tab per open tab so reload lands back in Q&A / sub-session.
+  useEffect(() => {
+    if (readerDocId !== docId) return;
+    const curTab = useTabs.getState().tabs.find((t) => t.docId === docId);
+    if (curTab && curTab.sideTab !== readerSideTab) {
+      useTabs.getState().updateTab(docId, { sideTab: readerSideTab });
+    }
+  }, [docId, readerDocId, readerSideTab]);
 
   // Keep window title synced when switching back to this tab
   useEffect(() => {

@@ -772,4 +772,94 @@ describe('E2E sync encryption, account isolation, and update semver check', () =
     expect(await ensurePdfBlobDownloaded('d-verify')).toBe(false);
     expect(await db.blobs.get('d-verify')).toBeUndefined();
   });
+
+  it('keeps subSessions local-only: clears on logout, never uploads, and cleans on remote doc/chat delete', async () => {
+    const now = Date.now();
+    await db.subSessions.bulkPut([
+      {
+        chatKey: 'd-local:c-local',
+        docId: 'd-local',
+        chatId: 'c-local',
+        stack: [
+          {
+            id: 'f1',
+            seed: { selectedText: 'sel', parentPinnedRules: '', parentMemorySummary: '' },
+            messages: [{ role: 'user', content: 'private sub question' }],
+            back: { scrollTop: 0, input: '', images: [] },
+          },
+        ],
+        updatedAt: now,
+      },
+      {
+        chatKey: 'd-keep:c-del',
+        docId: 'd-keep',
+        chatId: 'c-del',
+        stack: [
+          {
+            id: 'f2',
+            seed: { selectedText: 'sel2', parentPinnedRules: '', parentMemorySummary: '' },
+            messages: [{ role: 'user', content: 'sub on deleted chat' }],
+            back: { scrollTop: 0, input: '', images: [] },
+          },
+        ],
+        updatedAt: now,
+      },
+    ]);
+
+    useSync.getState().set({
+      serverUrl: 'https://sync.example.com',
+      username: 'alice',
+      lastAccountKey: accountKey('https://sync.example.com', 'alice'),
+      token: 'tok-alice',
+      autoSync: false,
+      lastRevision: 3,
+    });
+
+    let uploadedPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/sync/merge')) {
+        uploadedPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            mode: 'delta',
+            revision: 4,
+            updatedAt: now + 10,
+            missingBlobs: [],
+            state: {
+              deleted: {
+                docs: { 'd-local': now + 10 },
+                chats: { 'c-del': now + 10 },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    expect(await syncNow()).toBe(true);
+    expect(uploadedPayload).not.toBeNull();
+    expect(JSON.stringify(uploadedPayload)).not.toContain('subSessions');
+    expect(JSON.stringify(uploadedPayload)).not.toContain('private sub question');
+    expect(await db.subSessions.count()).toBe(0);
+
+    // clearLocalWorkspace also wipes local sub-sessions on logout
+    await db.subSessions.put({
+      chatKey: 'd-logout:c-logout',
+      docId: 'd-logout',
+      chatId: 'c-logout',
+      stack: [
+        {
+          id: 'f3',
+          seed: { selectedText: 's', parentPinnedRules: '', parentMemorySummary: '' },
+          messages: [],
+          back: { scrollTop: 0, input: '', images: [] },
+        },
+      ],
+      updatedAt: now + 20,
+    });
+    await clearLocalWorkspace();
+    expect(await db.subSessions.count()).toBe(0);
+  });
 });

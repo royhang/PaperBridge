@@ -162,7 +162,7 @@ interface ReaderStore {
   handoffTo: (target: 'glossary' | 'chat', text: string, pin?: PinnedSelection) => void;
   handoffImageToChat: (image: ChatImage, prompt?: string, autoSend?: boolean) => void;
   consumeHandoff: () => void;
-  open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode) => void;
+  open: (docId: string, title: string, pdf: PDFDocumentProxy, page: number, snapshot?: ReaderSnapshot, initialViewMode?: ViewMode, initialSideTab?: SideTab) => void;
   close: () => void;
   setScale: (s: number) => void;
   setFit: (fit: FitMode) => void;
@@ -336,7 +336,7 @@ export const useReader = create<ReaderStore>()((set) => ({
       cropDraft: null,
     }),
   consumeHandoff: () => set({ handoff: null }),
-  open: (docId, title, pdf, page, snapshot, initialViewMode) =>
+  open: (docId, title, pdf, page, snapshot, initialViewMode, initialSideTab) =>
     set((s) => {
       const keepTrans = snapshot && snapshot.transVersion === s.transVersion;
       const viewMode = snapshot?.viewMode ?? initialViewMode ?? 'original';
@@ -349,7 +349,7 @@ export const useReader = create<ReaderStore>()((set) => ({
         scale: snapshot?.scale ?? s.scale,
         fit: snapshot?.fit ?? s.fit,
         viewMode,
-        sideTab: snapshot?.sideTab ?? s.sideTab,
+        sideTab: snapshot?.sideTab ?? initialSideTab ?? s.sideTab,
         selection: null,
         pinnedSelection: null,
         cropMode: false,

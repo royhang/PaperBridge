@@ -1,6 +1,13 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { db, uid, type ChatRecord } from '../../db/db';
+import { db, uid, withIdbRetry, type ChatRecord, type SubSessionFrame } from '../../db/db';
+import {
+  clearSubSessionStack,
+  loadSubSessionForDoc,
+  saveSubSessionStack,
+  subSessionChatKey,
+  updateSubSessionMessages,
+} from '../../lib/subSessionStore';
 import { openSettings } from '../../lib/nav';
 import { useAndroidBack } from '../../lib/useAndroidBack';
 import { buildPaperContext, type PageText } from '../../lib/bm25';
@@ -71,14 +78,7 @@ const BOTTOM_THRESHOLD_PX = 64;
 const aborted = (signal: AbortSignal) => new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
 const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
 
-/** 选中一段另开的临时对话：只在内存里，退出就没了。 */
-interface SubSession {
-  id: string;
-  seed: SubSessionSeed;
-  messages: ChatMessage[];
-  /** 上一层离开时的样子，退出时放回去 */
-  back: { scrollTop: number; input: string; images: ChatImage[] };
-}
+const EMPTY_SUB_STACK: SubSessionFrame[] = [];
 
 const LiveAnswer = memo(function LiveAnswer({ channel, reading }: { channel: StreamChannel; reading: boolean }) {
   const text = useSyncExternalStore(channel.subscribe, channel.getSnapshot);
@@ -233,14 +233,26 @@ export function ChatPanel() {
   const chatCompactionMode = useSettings((s) => s.chatCompactionMode);
   const cropMode = useReader((s) => s.cropMode);
   const toggleCropMode = useReader((s) => s.toggleCropMode);
-  const chats = useLiveQuery(
-    async () =>
-      docId
-        ? (await db.chats.where('docId').equals(docId).toArray()).sort((a, b) => b.updatedAt - a.updatedAt)
-        : [],
+  const chatsResult = useLiveQuery(
+    async () => {
+      if (!docId) return { docId: null as string | null, list: [] as ChatRecord[] };
+      const list = await withIdbRetry(async () => {
+        if ((await db.chats.count()) === 0) return [];
+        return (await db.chats.where('docId').equals(docId).toArray()).sort((a, b) => b.updatedAt - a.updatedAt);
+      }, 'loadChats');
+      return { docId, list };
+    },
     [docId],
   );
-  const [chatId, setChatId] = useState<string | null>(null);
+  const chats = docId && chatsResult?.docId === docId ? chatsResult.list : undefined;
+  const [selectedChat, setSelectedChat] = useState<{ docId: string; chatId: string } | null>(null);
+  const rawChatId = selectedChat?.docId === docId ? selectedChat.chatId : null;
+  const setChatId = useCallback(
+    (next: string | null) => {
+      setSelectedChat(docId && next !== null ? { docId, chatId: next } : null);
+    },
+    [docId],
+  );
   const [input, setInput] = useState('');
   const [pendingState, setPendingState] = useState<{ docId: string | null; images: ChatImage[] }>({ docId: null, images: [] });
   const [previewState, setPreviewState] = useState<{ docId: string | null; img: ChatImage } | null>(null);
@@ -259,14 +271,16 @@ export function ChatPanel() {
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [activeTurn, setActiveTurn] = useState(1);
   const [chatSelState, setChatSelState] = useState<{ scope: string; text: string; turn: number; x: number; top: number; bottom: number } | null>(null);
-  const [subStack, setSubStack] = useState<SubSession[]>([]);
+  const [subState, setSubState] = useState<{ parentKey: string; stack: SubSessionFrame[] } | null>(null);
   const [answered, setAnswered] = useState<{ chatId: string; messages: ChatMessage[] } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLButtonElement>(null);
   const chatSelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hydration, setHydration] = useState<{ docId: string; ok: boolean } | null>(null);
+  const hydratedDocRef = useRef<string | null>(null);
+  const subOpSeqRef = useRef(0);
+  const subRevRef = useRef<Record<string, number>>({});
 
-  const subDepth = subStack.length;
-  const subSession = subStack.at(-1);
   const pendingImages = pendingState.docId === docId ? pendingState.images : [];
   const previewImg = previewState && previewState.docId === docId ? previewState.img : null;
 
@@ -307,7 +321,45 @@ export function ChatPanel() {
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendRef = useRef<(text: string, forceFullText?: boolean, overrideImages?: ChatImage[]) => Promise<void>>(async () => {});
 
-  const chat: ChatRecord | undefined = chats?.find((c) => c.id === chatId) ?? (chatId === null ? chats?.[0] : undefined);
+  const chat: ChatRecord | undefined = chats?.find((c) => c.id === rawChatId) ?? (rawChatId === null ? chats?.[0] : undefined);
+  const currentParentKey = docId && chat?.id ? subSessionChatKey(docId, chat.id) : '';
+  const subStack = subState && currentParentKey && subState.parentKey === currentParentKey ? subState.stack : EMPTY_SUB_STACK;
+  const subDepth = subStack.length;
+  const subSession = subStack.at(-1);
+  const subReady = !docId || (chats !== undefined && hydration?.docId === docId && hydration.ok);
+
+  useEffect(() => {
+    if (!docId) {
+      hydratedDocRef.current = null;
+      return;
+    }
+    if (hydratedDocRef.current === docId) return;
+    let cancelled = false;
+    const targetDocId = docId;
+    const seq = subOpSeqRef.current;
+    void loadSubSessionForDoc(targetDocId)
+      .then((rec) => {
+        if (cancelled) return;
+        hydratedDocRef.current = targetDocId;
+        setHydration({ docId: targetDocId, ok: true });
+        if (subOpSeqRef.current !== seq) return;
+        if (rec && rec.stack.length > 0) {
+          subRevRef.current[rec.chatKey] = rec.revision ?? 0;
+          setSelectedChat((prev) => (prev?.docId === targetDocId ? prev : { docId: targetDocId, chatId: rec.chatId }));
+          setSubState({ parentKey: rec.chatKey, stack: rec.stack });
+        }
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        hydratedDocRef.current = targetDocId;
+        setHydration({ docId: targetDocId, ok: false });
+        setError(`恢复子会话失败：${describeError(e)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [docId]);
+
   const stored = useMemo(() => chat?.messages ?? [], [chat]);
   // 刚写完的回答先接在后面显示，从库里读到它了再换过去；中间来的别的更新还没有它，不能算数
   const ahead = answered && answered.chatId === chat?.id && answered.messages.length > stored.length;
@@ -436,6 +488,11 @@ export function ChatPanel() {
   }, [chatSel]);
 
   const enterSubSession = (selectedText: string, turnNumber: number) => {
+    if (!docId || !subReady || !chat?.id) {
+      dropChatSel();
+      setError('当前对话尚未就绪，暂无法开启子会话');
+      return;
+    }
     if (subDepth >= MAX_SUB_SESSION_DEPTH) {
       dropChatSel();
       setError('无法再增加新的子会话（已达 100 层上限）');
@@ -460,7 +517,27 @@ export function ChatPanel() {
       sourceTurnAnswer: source?.assistants.map((a) => a.content).join('\n\n'),
     };
     const back = { scrollTop: listRef.current?.scrollTop ?? 0, input, images: pendingImages };
-    setSubStack([...subStack, { id: uid(), seed, messages: [], back }]);
+    subOpSeqRef.current += 1;
+    const nextStack: SubSessionFrame[] = [...subStack, { id: uid(), seed, messages: [], back }];
+    const parentChatId = chat.id;
+    const parentKey = subSessionChatKey(docId, parentChatId);
+    const expectedRevision = subRevRef.current[parentKey] ?? 0;
+    if (expectedRevision >= 0) subRevRef.current[parentKey] = expectedRevision + 1;
+    // Pin parent chatId so remote sync reordering cannot swap the chat underneath an active sub-session
+    setSelectedChat({ docId, chatId: parentChatId });
+    setSubState({ parentKey, stack: nextStack });
+    void saveSubSessionStack(docId, parentChatId, nextStack, { expectedRevision })
+      .then((ok) => {
+        if (!ok) {
+          // Lock out subsequent stale writes until reload or full exit
+          subRevRef.current[parentKey] = -1;
+          setError('子会话状态已在其他窗口变更，请刷新后重试');
+        }
+      })
+      .catch((e) => {
+        subRevRef.current[parentKey] = -1;
+        setError(`子会话没能存到本机：${describeError(e)}`);
+      });
     dropChatSel();
     setNavOpen(false);
     setMemoryOpen(false);
@@ -472,11 +549,37 @@ export function ChatPanel() {
 
   /** 退到第 depth 层，0 是主会话。退出的几层就此清空，正在输出的回答也停下。 */
   const leaveSubSession = (depth: number) => {
+    if (depth < 0 || depth >= subStack.length) return;
     const { back } = subStack[depth];
     ctrlRef.current?.abort();
     ctrlRef.current = null;
     backScrollRef.current = back.scrollTop;
-    setSubStack(subStack.slice(0, depth));
+    subOpSeqRef.current += 1;
+    const nextStack = subStack.slice(0, depth);
+    setSubState(nextStack.length > 0 ? { parentKey: currentParentKey, stack: nextStack } : null);
+    if (docId && chat?.id) {
+      if (nextStack.length === 0) {
+        delete subRevRef.current[currentParentKey];
+        void clearSubSessionStack(docId, chat.id).catch((e) => {
+          setError(`退出子会话时清理本机记录失败：${describeError(e)}`);
+        });
+      } else {
+        const expectedRevision = subRevRef.current[currentParentKey] ?? 0;
+        if (expectedRevision >= 0) subRevRef.current[currentParentKey] = expectedRevision + 1;
+        void saveSubSessionStack(docId, chat.id, nextStack, { expectedRevision })
+          .then((ok) => {
+            if (!ok) {
+              // Lock out subsequent stale writes until reload or full exit
+              subRevRef.current[currentParentKey] = -1;
+              setError('子会话已在其他窗口退出或变更，请刷新后查看');
+            }
+          })
+          .catch((e) => {
+            subRevRef.current[currentParentKey] = -1;
+            setError(`更新子会话状态失败：${describeError(e)}`);
+          });
+      }
+    }
     dropChatSel();
     setStage(null);
     setError('');
@@ -795,7 +898,8 @@ export function ChatPanel() {
     const attached = overrideImages ?? pendingImages;
     const trimmed = text.trim();
     // Synchronous lock: the controller is claimed before the first await.
-    if (!docId || !pdf || (!trimmed && attached.length === 0) || ctrlRef.current) return;
+    if (!docId || !pdf || !subReady || (!trimmed && attached.length === 0) || ctrlRef.current) return;
+    subOpSeqRef.current += 1;
     setError('');
     let llm;
     try {
@@ -828,7 +932,26 @@ export function ChatPanel() {
           .slice(-2)
           .map((m) => m.content)
           .join('\n');
-    const saveSub = (next: ChatMessage[]) => setSubStack((stack) => stack.map((f) => (f.id === sub?.id ? { ...f, messages: next } : f)));
+    const targetDocId = docId;
+    const targetChatId = chat?.id ?? '';
+    const targetParentKey = targetDocId && targetChatId ? subSessionChatKey(targetDocId, targetChatId) : '';
+    const saveSub = (next: ChatMessage[]) => {
+      if (!sub) return;
+      subOpSeqRef.current += 1;
+      setSubState((prev) => {
+        if (!prev || prev.parentKey !== targetParentKey) return prev;
+        if (!prev.stack.some((f) => f.id === sub.id)) return prev;
+        return {
+          ...prev,
+          stack: prev.stack.map((f) => (f.id === sub.id ? { ...f, messages: next } : f)),
+        };
+      });
+      if (targetDocId && targetChatId) {
+        void updateSubSessionMessages(targetDocId, targetChatId, sub.id, next).catch((e) => {
+          setError(`子会话消息没能存到本机：${describeError(e)}`);
+        });
+      }
+    };
     let out = '';
     let requestHasImages = attached.length > 0;
     let usedPaperMode: ChatContextTrace['paperMode'] = 'none';
@@ -1034,6 +1157,8 @@ export function ChatPanel() {
   const trace = lastTrace && lastTrace.chatId === chat?.id ? lastTrace.trace : null;
 
   const startNew = () => {
+    subOpSeqRef.current += 1;
+    setSubState(null);
     setChatId('');
     setNavOpen(false);
     setMemoryOpen(false);
@@ -1041,7 +1166,15 @@ export function ChatPanel() {
   const removeChat = async () => {
     if (!chat || !(await confirmAction({ title: '删除此对话？', body: `「${chat.title}」删除后无法恢复。`, confirm: '删除', danger: true }))) return;
     compactCtrlRef.current?.abort();
+    subOpSeqRef.current += 1;
+    setSubState(null);
     void db.chats.delete(chat.id);
+    if (docId) {
+      delete subRevRef.current[subSessionChatKey(docId, chat.id)];
+      void clearSubSessionStack(docId, chat.id).catch((e) => {
+        setError(`清理子会话失败：${describeError(e)}`);
+      });
+    }
     setChatId(null);
     setNavOpen(false);
     setMemoryOpen(false);
@@ -1074,6 +1207,8 @@ export function ChatPanel() {
             className="select ghost grow"
             value={chat?.id ?? ''}
             onChange={(e) => {
+              subOpSeqRef.current += 1;
+              setSubState(null);
               setChatId(e.target.value || '');
               setNavOpen(false);
               setMemoryOpen(false);
@@ -1268,7 +1403,7 @@ export function ChatPanel() {
         {quick.length > 0 && (
           <div className="chips">
             {quick.map((q) => (
-              <button key={q.label} type="button" className="chip" disabled={busy} onClick={() => void send(q.prompt, q.full || undefined)}>
+              <button key={q.label} type="button" className="chip" disabled={busy || !subReady} onClick={() => void send(q.prompt, q.full || undefined)}>
                 {q.label}
               </button>
             ))}
@@ -1312,7 +1447,7 @@ export function ChatPanel() {
                 <Icon name="stop" />
               </button>
             ) : (
-              <button type="button" className="send" aria-label="发送" data-tip="发送 (Enter)" disabled={!input.trim() && !pendingImages.length} onClick={() => void send(input)}>
+              <button type="button" className="send" aria-label="发送" data-tip="发送 (Enter)" disabled={!subReady || (!input.trim() && !pendingImages.length)} onClick={() => void send(input)}>
                 <Icon name="send" />
               </button>
             )}

@@ -1,6 +1,7 @@
 import { db, type ChatRecord, type Collection, type DocRecord, type GlossaryEntry, type InkStroke, type NoteRecord, type TranslationRecord } from '../db/db';
 import { desktop } from '../lib/desktop';
 import { hasWebCryptoSubtle, sha256HexAsync } from '../lib/sha256';
+import { resetSubSessionStoreEpoch } from '../lib/subSessionStore';
 import { useLibrary } from '../store/library';
 import { useReader } from '../store/reader';
 import { isMirroringSettings, normalizeChatSystem, useSettings, type Settings } from '../store/settings';
@@ -202,6 +203,7 @@ export function accountKey(serverUrl: string, username: string): string {
  */
 export async function clearLocalWorkspace(): Promise<void> {
   syncSessionEpoch++;
+  resetSubSessionStoreEpoch();
   if (debounceTimer) {
     clearTimeout(debounceTimer);
     debounceTimer = null;
@@ -234,7 +236,7 @@ export async function clearLocalWorkspace(): Promise<void> {
   await withHooksSuppressed(async () => {
     await db.transaction(
       'rw',
-      [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations, db.paragraphs, db.doctext],
+      [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.subSessions, db.translations, db.paragraphs, db.doctext],
       async () => {
         await Promise.all([
           db.docs.clear(),
@@ -244,6 +246,7 @@ export async function clearLocalWorkspace(): Promise<void> {
           db.inks.clear(),
           db.glossary.clear(),
           db.chats.clear(),
+          db.subSessions.clear(),
           db.translations.clear(),
           db.paragraphs.clear(),
           db.doctext.clear(),
@@ -1075,18 +1078,24 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
           const known = await db.translations.bulkGet(rTrans.map((t) => t.key));
           const hasNewTranslations = rTrans.some((t, i) => t.result !== known[i]?.result || !!t.manual !== !!known[i]?.manual);
           await withHooksSuppressed(async () => {
-            await db.transaction('rw', [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.translations], async () => {
+            await db.transaction('rw', [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.subSessions, db.translations], async () => {
               for (const id of Object.keys(del.docs ?? {})) {
                 if (!remote.docs?.[id] && (stillDirty.docs?.[id] ?? 0) <= (dirtySnap.docs?.[id] ?? 0)) {
                   await db.docs.delete(id);
                   await db.blobs.delete(id);
+                  await db.subSessions.where('docId').equals(id).delete();
                 }
               }
               for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && (stillDirty.collections?.[id] ?? 0) <= (dirtySnap.collections?.[id] ?? 0)) await db.collections.delete(id);
               for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && (stillDirty.notes?.[id] ?? 0) <= (dirtySnap.notes?.[id] ?? 0)) await db.notes.delete(id);
               for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && (stillDirty.inks?.[id] ?? 0) <= (dirtySnap.inks?.[id] ?? 0)) await db.inks.delete(id);
               for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && (stillDirty.glossary?.[id] ?? 0) <= (dirtySnap.glossary?.[id] ?? 0)) await db.glossary.delete(id);
-              for (const id of Object.keys(del.chats ?? {})) if (!remote.chats?.[id] && (stillDirty.chats?.[id] ?? 0) <= (dirtySnap.chats?.[id] ?? 0)) await db.chats.delete(id);
+              for (const id of Object.keys(del.chats ?? {})) {
+                if (!remote.chats?.[id] && (stillDirty.chats?.[id] ?? 0) <= (dirtySnap.chats?.[id] ?? 0)) {
+                  await db.chats.delete(id);
+                  await db.subSessions.where('chatId').equals(id).delete();
+                }
+              }
 
               if (rDocs.length) await db.docs.bulkPut(rDocs);
               if (rCols.length) await db.collections.bulkPut(rCols);
