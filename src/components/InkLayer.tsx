@@ -404,24 +404,6 @@ export const InkLayer = memo(function InkLayer({
     }
   };
 
-  const resetEraseDrag = (restorePending: boolean) => {
-    if (eraseRafRef.current) {
-      cancelAnimationFrame(eraseRafRef.current);
-      eraseRafRef.current = 0;
-    }
-    origInksRef.current = [];
-    origNotesRef.current = [];
-    workInksRef.current = [];
-    workNotesRef.current = [];
-    splitParentRef.current.clear();
-    prevErasePtRef.current = null;
-    eraseDirtyRef.current = false;
-    if (restorePending) {
-      setDraftInks(pendingInksRef.current);
-      onDraftNotesRef.current?.(pendingNotesRef.current);
-    }
-  };
-
   const commitEraseBatch = () => {
     if (eraseRafRef.current) {
       cancelAnimationFrame(eraseRafRef.current);
@@ -815,22 +797,6 @@ export const InkLayer = memo(function InkLayer({
     return wasErasing;
   };
 
-  const cancelStroke = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (activePointer.current !== e.pointerId) return;
-    const wasErasing = releaseActive(e);
-    if (wasErasing) {
-      resetEraseDrag(true);
-      reconcilePendingInks();
-      reconcilePendingNotes();
-      return;
-    }
-    draftRef.current = [];
-    draftMetaRef.current = null;
-    setDraftKind(null);
-    reconcilePendingInks();
-    reconcilePendingNotes();
-  };
-
   const finishStroke = (e: React.PointerEvent<SVGSVGElement>) => {
     if (activePointer.current !== e.pointerId) return;
     const wasErasing = releaseActive(e);
@@ -883,8 +849,8 @@ export const InkLayer = memo(function InkLayer({
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={finishStroke}
-      onPointerCancel={cancelStroke}
-      onLostPointerCapture={cancelStroke}
+      onPointerCancel={finishStroke}
+      onLostPointerCapture={finishStroke}
       onPointerLeave={() => {
         if (activePointer.current === null) {
           rectRef.current = null;
