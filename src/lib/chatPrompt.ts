@@ -17,11 +17,15 @@ export const CHAT_MODE_PROMPTS: Record<ChatMode, string> = {
 };
 
 const IMAGE_GROUNDING_NOTE = `Visual figure/table analysis rules:
-- One or more cropped images (figures, architecture diagrams, plots, or tables) from the paper are attached. Inspect the visual details carefully alongside the paper text.
+- When cropped images (figures, architecture diagrams, plots, formulas, or tables) from the paper are attached, inspect the visual details carefully alongside the paper text.
 - Cite exact visible module names, arrows, axes, legends, metrics, and table numbers when relevant.
 - If any small text or number in the crop is blurry or illegible, state that clearly rather than guessing.`;
 
-/** Assemble the Q&A system prompt for the selected mode and attach optional paper context. */
+/**
+ * Assemble the Q&A system prompt for the selected mode and attach optional paper context.
+ * Visual rules are always included in the static header so text-only and screenshot turns keep
+ * a byte-identical system prefix for prompt caching across all providers.
+ */
 export function buildChatSystemPrompt(opts: {
   template?: string;
   to: string;
@@ -33,6 +37,5 @@ export function buildChatSystemPrompt(opts: {
   const raw = opts.template?.trim() ? normalizeChatSystem(opts.template) : DEFAULT_PROMPTS.chatSystem;
   const vars: Record<string, string> = { to: opts.to, title: opts.title };
   const base = raw.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? '');
-  const visual = opts.hasImages ? `\n\n${IMAGE_GROUNDING_NOTE}` : '';
-  return `${base}\n\n${CHAT_MODE_PROMPTS[opts.mode]}${visual}${opts.paperContext ?? ''}`;
+  return `${base}\n\n${CHAT_MODE_PROMPTS[opts.mode]}\n\n${IMAGE_GROUNDING_NOTE}${opts.paperContext ?? ''}`;
 }

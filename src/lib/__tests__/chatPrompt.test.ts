@@ -56,12 +56,14 @@ describe('chat prompt & mode helpers', () => {
     expect(CHAT_MODE_TEMPERATURE.extended).toBeGreaterThan(CHAT_MODE_TEMPERATURE.strict);
   });
 
-  it('appends visual grounding instructions only when hasImages is true', () => {
+  it('keeps the system prompt byte-identical between text-only and image turns for prefix caching', () => {
+    const paperContext = '\n\n<paper>\n[p.1]\nStable paper text\n</paper>';
     const withImg = buildChatSystemPrompt({
       template: DEFAULT_PROMPTS.chatSystem,
       to: '简体中文 (zh-CN)',
       title: 'Vision Paper',
       mode: 'extended',
+      paperContext,
       hasImages: true,
     });
     const withoutImg = buildChatSystemPrompt({
@@ -69,8 +71,12 @@ describe('chat prompt & mode helpers', () => {
       to: '简体中文 (zh-CN)',
       title: 'Vision Paper',
       mode: 'extended',
+      paperContext,
+      hasImages: false,
     });
     expect(withImg).toContain('Visual figure/table analysis rules');
-    expect(withoutImg).not.toContain('Visual figure/table analysis rules');
+    expect(withImg).toContain('When cropped images');
+    expect(withImg).toBe(withoutImg);
+    expect(withImg.indexOf('Visual figure/table analysis rules')).toBeLessThan(withImg.indexOf('<paper>'));
   });
 });

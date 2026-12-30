@@ -62,6 +62,12 @@ export function getChatLLM(): { cfg: ProviderConfig; provider: LLMProvider } {
 
 // ---------------------------------------------------------------- glossary
 
+export const MAX_STABLE_GLOSSARY_ENTRIES = 120;
+export const MAX_STABLE_GLOSSARY_CHARS = 4000;
+
+const compareGlossaryEntries = (a: GlossaryEntry, b: GlossaryEntry) =>
+  a.source.toLowerCase().localeCompare(b.source.toLowerCase()) || a.source.localeCompare(b.source);
+
 export async function loadGlossary(docId?: string): Promise<GlossaryEntry[]> {
   const scopes = docId ? ['global', docId] : ['global'];
   const rows = await db.glossary.where('scope').anyOf(scopes).toArray();
@@ -77,6 +83,28 @@ export async function loadGlossary(docId?: string): Promise<GlossaryEntry[]> {
 export function relevantGlossary(glossary: GlossaryEntry[], text: string): GlossaryEntry[] {
   const lower = text.toLowerCase();
   return glossary.filter((g) => g.source && lower.includes(g.source.toLowerCase()));
+}
+
+/**
+ * Pick the glossary list sent in the LLM system prompt:
+ * for document-scoped requests within `MAX_STABLE_GLOSSARY_ENTRIES` and `MAX_STABLE_GLOSSARY_CHARS`,
+ * send the full deterministically sorted glossary so every batch of the same paper shares a
+ * byte-identical prefix. Oversized glossaries fall back to matched terms for that batch.
+ */
+export function selectPromptGlossary(
+  glossary: GlossaryEntry[],
+  text: string,
+  stableDocGlossary: boolean,
+): GlossaryEntry[] {
+  const valid = glossary.filter((g) => g.source);
+  let useFull = false;
+  if (stableDocGlossary && valid.length <= MAX_STABLE_GLOSSARY_ENTRIES) {
+    let chars = 0;
+    for (const e of valid) chars += e.source.length + e.target.length + 6;
+    useFull = chars <= MAX_STABLE_GLOSSARY_CHARS;
+  }
+  const picked = useFull ? valid : relevantGlossary(valid, text);
+  return [...picked].sort(compareGlossaryEntries);
 }
 
 function glossaryBlock(entries: GlossaryEntry[]): string {
@@ -123,6 +151,7 @@ interface Snapshot {
   glossary: GlossaryEntry[];
   title: string;
   extra: string;
+  hasDocId: boolean;
 }
 
 async function snapshot(opts: TranslateOpts, cfgOverride?: ProviderConfig): Promise<Snapshot> {
@@ -137,6 +166,7 @@ async function snapshot(opts: TranslateOpts, cfgOverride?: ProviderConfig): Prom
     glossary: await loadGlossary(opts.docId),
     title: opts.docTitle ?? '',
     extra: opts.extraRule ?? '',
+    hasDocId: Boolean(opts.docId),
   };
 }
 
@@ -146,7 +176,7 @@ function buildSystemPrompt(snap: Snapshot, text: string): string {
   return fillTemplate(snap.template + (snap.extra ? `\n- ${snap.extra}` : ''), {
     from: langLabel(snap.from),
     to: langLabel(snap.to),
-    glossary: glossaryBlock(relevantGlossary(snap.glossary, text)),
+    glossary: glossaryBlock(selectPromptGlossary(snap.glossary, text, snap.hasDocId)),
     context: snap.title ? `\n- Context: the text is from the paper "${snap.title}".` : '',
   });
 }

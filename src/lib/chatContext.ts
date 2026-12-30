@@ -16,6 +16,10 @@ export const RECENT_HISTORY_MESSAGES = 2;
 export const COMPACT_TRIGGER_MESSAGES = 4;
 export const COMPACT_MANUAL_MIN_MESSAGES = 2;
 export const COMPACT_TRIGGER_TOKENS = 1400;
+export const CACHE_FRIENDLY_COMPACT_TRIGGER_MESSAGES = 12;
+export const CACHE_FRIENDLY_COMPACT_TRIGGER_TOKENS = 4500;
+export const CACHE_FRIENDLY_MAX_EPOCH_MESSAGES = 20;
+export const CACHE_FRIENDLY_MAX_EPOCH_TOKENS = 8000;
 export const MAX_PRIOR_ASSISTANT_CHARS = 1200;
 export const MAX_MEMORY_SUMMARY_CHARS = 1500;
 export const MAX_INSTANT_MEMORY_CHARS = 1500;
@@ -342,6 +346,7 @@ export function buildCompactedChatHistory(
     pinnedRules?: string;
     recentPrior?: number;
     stripCurrentImages?: boolean;
+    cacheFriendly?: boolean;
   },
 ): {
   apiMessages: ChatMessage[];
@@ -374,11 +379,11 @@ export function buildCompactedChatHistory(
       apiMessages: [
         {
           role: 'user',
-          content: `<conversation_checkpoint covered_messages="0">\n本会话用户指定的持久回答要求（后续每轮均须严格遵守）：\n${manualRules}\n</conversation_checkpoint>`,
+          content: `<conversation_checkpoint covered_messages="0">\n以下是更早对话轮次的压缩记忆（仅供参考，事实细节请以论文原文为准）：\n本会话用户指定的持久回答要求（后续每轮均须严格遵守）：\n${manualRules}\n</conversation_checkpoint>`,
         },
         {
           role: 'assistant',
-          content: '已了解本会话的固定要求，我将严格遵守并结合论文原文回答。',
+          content: '已了解此前对话要点，我将结合论文原文继续回答。',
         },
         current,
       ],
@@ -389,10 +394,27 @@ export function buildCompactedChatHistory(
     };
   }
 
-  const recentPrior = Math.max(0, opts?.recentPrior ?? RECENT_HISTORY_MESSAGES);
   const prior = history.slice(0, -1);
 
-  let recentStartIndex = Math.max(0, prior.length - recentPrior);
+  let recentStartIndex: number;
+  if (opts?.cacheFriendly && opts?.recentPrior === undefined) {
+    // Keep the epoch window append-only starting at `memoryCoveredCount` within a hard ceiling,
+    // falling back to the bounded sliding window if compaction failed or memory was cleared.
+    const safeEpochStart = Math.max(0, Math.min(opts?.memoryCoveredCount ?? 0, prior.length));
+    const epochSlice = prior.slice(safeEpochStart);
+    const epochTokens = estimatePayloadTokens(epochSlice.map(prunePriorMessage));
+    if (
+      epochSlice.length <= CACHE_FRIENDLY_MAX_EPOCH_MESSAGES &&
+      epochTokens <= CACHE_FRIENDLY_MAX_EPOCH_TOKENS
+    ) {
+      recentStartIndex = safeEpochStart;
+    } else {
+      recentStartIndex = Math.max(0, prior.length - RECENT_HISTORY_MESSAGES);
+    }
+  } else {
+    const recentPrior = Math.max(0, opts?.recentPrior ?? RECENT_HISTORY_MESSAGES);
+    recentStartIndex = Math.max(0, prior.length - recentPrior);
+  }
   // Never start the API history slice with an orphaned assistant turn.
   while (recentStartIndex < prior.length && prior[recentStartIndex].role === 'assistant') {
     recentStartIndex++;
@@ -587,7 +609,7 @@ export function buildSubSessionChatHistory(
 export function evaluateCompactionPlan(
   messages: readonly ChatMessage[],
   coveredCount: number,
-  opts: { mode: ChatCompactionMode; manual?: boolean; recentPrior?: number },
+  opts: { mode: ChatCompactionMode; manual?: boolean; recentPrior?: number; cacheFriendly?: boolean },
 ): { shouldCompact: boolean; targetCoveredCount: number; pendingCount: number; pendingTokens: number } {
   const recentPrior = Math.max(0, opts.recentPrior ?? RECENT_HISTORY_MESSAGES);
   let recentStart = Math.max(0, messages.length - recentPrior);
@@ -601,11 +623,12 @@ export function evaluateCompactionPlan(
   if (pendingSlice.length < COMPACT_MANUAL_MIN_MESSAGES) {
     return { shouldCompact: false, targetCoveredCount: recentStart, pendingCount: pendingSlice.length, pendingTokens };
   }
-  const shouldCompact =
-    Boolean(opts.manual) ||
-    opts.mode === 'instant' ||
-    pendingTokens >= COMPACT_TRIGGER_TOKENS ||
-    pendingSlice.length >= 6;
+  const shouldCompact = opts.manual
+    ? true
+    : opts.cacheFriendly
+      ? pendingSlice.length >= CACHE_FRIENDLY_COMPACT_TRIGGER_MESSAGES ||
+        pendingTokens >= CACHE_FRIENDLY_COMPACT_TRIGGER_TOKENS
+      : opts.mode === 'instant' || pendingTokens >= COMPACT_TRIGGER_TOKENS || pendingSlice.length >= 6;
   return { shouldCompact, targetCoveredCount: recentStart, pendingCount: pendingSlice.length, pendingTokens };
 }
 

@@ -4,13 +4,18 @@ import { db } from '../../db/db';
 import { resolveInitialViewMode } from '../../store/reader';
 import { useSettings } from '../../store/settings';
 import {
+  MAX_STABLE_GLOSSARY_CHARS,
+  MAX_STABLE_GLOSSARY_ENTRIES,
   cacheKey,
   getCachedTranslations,
   getCachedTranslationsDetailed,
   glossaryFingerprint,
   saveManualTranslation,
+  selectPromptGlossary,
+  translateBatch,
   unlockManualTranslation,
 } from '../translate';
+import { vi } from 'vitest';
 
 type Snap = Parameters<typeof cacheKey>[0];
 const base = {
@@ -135,5 +140,62 @@ describe('cacheKey & resilient translation cache', () => {
     expect(resolveInitialViewMode({ savedViewMode: 'original', cachedTranslationsCount: 50, isNarrowScreen: false })).toBe('original');
     expect(resolveInitialViewMode({ savedViewMode: 'translated', cachedTranslationsCount: 0, isNarrowScreen: false })).toBe('translated');
     expect(resolveInitialViewMode({ cachedTranslationsCount: 1, isNarrowScreen: false })).toBe('original');
+  });
+
+  it('uses a full deterministically sorted doc glossary in LLM system prompts for prefix caching without changing cache keys', async () => {
+    const gA = { id: 'g1', source: 'Transformer', target: '变换器', scope: 'd1', createdAt: 1 };
+    const gB = { id: 'g2', source: 'attention', target: '注意力', scope: 'd1', createdAt: 2 };
+    const gEmpty = { id: 'g3', source: '', target: '空', scope: 'd1', createdAt: 3 };
+    expect(selectPromptGlossary([gA, gEmpty, gB], 'plain sentence without terms', true).map((g) => g.source)).toEqual([
+      'attention',
+      'Transformer',
+    ]);
+    expect(selectPromptGlossary([gA, gB], 'only attention here', false).map((g) => g.source)).toEqual(['attention']);
+
+    const large = Array.from({ length: MAX_STABLE_GLOSSARY_ENTRIES + 1 }, (_, i) => ({
+      id: `l-${i}`,
+      source: `term${i}`,
+      target: `术语${i}`,
+      scope: 'd1',
+      createdAt: i,
+    }));
+    expect(selectPromptGlossary(large, 'uses term5 only', true).map((g) => g.source)).toEqual(['term5']);
+
+    // Oversized character budget also falls back to matched terms only
+    const longTarget = '译'.repeat(Math.ceil(MAX_STABLE_GLOSSARY_CHARS / 2));
+    const heavyGloss = [
+      { id: 'h1', source: 'alpha', target: longTarget, scope: 'd1', createdAt: 1 },
+      { id: 'h2', source: 'beta', target: longTarget, scope: 'd1', createdAt: 2 },
+    ];
+    expect(selectPromptGlossary(heavyGloss, 'only alpha appears', true).map((g) => g.source)).toEqual(['alpha']);
+
+    // Two batches hitting disjoint glossary terms share byte-identical system prompts when docId is set
+    await db.glossary.bulkPut([gA, gB]);
+    const pCfg = { id: 'p-cache', name: 'LLM', kind: 'openai' as const, baseUrl: 'https://api.example.test/v1', apiKey: 'sk-test', model: 'm1' };
+    useSettings.getState().set({ providers: [pCfg], translateProviderId: 'p-cache', targetLang: 'zh-CN' });
+    const systems: string[] = [];
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      systems.push(body.messages.find((m) => m.role === 'system')?.content ?? '');
+      const sse =
+        'data: {"choices":[{"delta":{"content":"<seg id=\\"1\\">甲</seg><seg id=\\"2\\">乙</seg>"}}]}\n\ndata: [DONE]\n\n';
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    try {
+      await translateBatch(['Transformer model', 'Transformer block'], { docId: 'd1', docTitle: 'Paper' });
+      await translateBatch(['attention map', 'attention score'], { docId: 'd1', docTitle: 'Paper' });
+      expect(systems).toHaveLength(2);
+      expect(systems[0]).toBe(systems[1]);
+      expect(systems[0]).toContain('attention → 注意力');
+      expect(systems[0]).toContain('Transformer → 变换器');
+      expect(await cacheKey({ ...base, glossary: [gA, gB] }, 'Transformer model')).not.toBe(
+        await cacheKey({ ...base, glossary: [gB] }, 'Transformer model'),
+      );
+      expect(await cacheKey({ ...base, glossary: [gA, gB] }, 'attention map')).toBe(
+        await cacheKey({ ...base, glossary: [gB] }, 'attention map'),
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

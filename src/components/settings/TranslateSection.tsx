@@ -77,10 +77,10 @@ export function TranslateSection() {
           <span>正文上下文策略</span>
           <select className="select" value={s.chatContextMode ?? 'smart'} onChange={(e) => s.set({ chatContextMode: e.target.value as typeof s.chatContextMode })}>
             <option value="smart">智能检索相关页面（节省 Token）</option>
-            <option value="full">附带全文（超长时自动检索）</option>
+            <option value="full">附带全文（支持前缀缓存推荐，超长时自动检索）</option>
             <option value="none">仅引用与对话上下文</option>
           </select>
-          <span className="hint">本地自动选取首页、当前页及与问题最相关的页面。</span>
+          <span className="hint">「智能检索」适合无前缀缓存接口；「附带全文」保持前缀稳定并分段压缩历史，支持前缀缓存的 API 命中率更高。</span>
         </label>
         <label className="field">
           <span>长对话记忆压缩</span>

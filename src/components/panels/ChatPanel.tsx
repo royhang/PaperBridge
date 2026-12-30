@@ -442,12 +442,20 @@ export function ChatPanel() {
       return;
     }
     const source = turns.find((t) => t.turnNumber === turnNumber) ?? turns.at(-1);
+    const covered = chat?.memoryCoveredCount ?? 0;
+    const sourceMsgs = new Set<ChatMessage>([...(source?.user ? [source.user] : []), ...(source?.assistants ?? [])]);
+    const uncoveredParent = messages.slice(covered).filter((m) => !sourceMsgs.has(m));
     const seed: SubSessionSeed = {
       selectedText,
       parentPinnedRules: subSession ? subSession.seed.parentPinnedRules : pinnedRules,
       parentMemorySummary: subSession
         ? buildNestedParentSummary(subSession.seed, subSession.messages)
-        : chat?.memorySummary || compileInstantMemory({ slice: messages.slice(0, -2), maxChars: 900 }),
+        : compileInstantMemory({
+            prevSummary: chat?.memorySummary,
+            slice: uncoveredParent,
+            startTurnNumber: Math.floor(covered / 2) + 1,
+            maxChars: 900,
+          }),
       sourceTurnQuestion: source?.question || source?.quote,
       sourceTurnAnswer: source?.assistants.map((a) => a.content).join('\n\n'),
     };
@@ -713,9 +721,14 @@ export function ChatPanel() {
       prevSummary: string | undefined,
       prevCovered: number,
       manual: boolean,
+      cacheFriendlyOverride?: boolean,
     ) => {
       const s = useSettings.getState();
-      const plan = evaluateCompactionPlan(fullMessages, prevCovered, { mode: s.chatCompactionMode, manual });
+      const plan = evaluateCompactionPlan(fullMessages, prevCovered, {
+        mode: s.chatCompactionMode,
+        manual,
+        cacheFriendly: cacheFriendlyOverride ?? s.chatContextMode === 'full',
+      });
       if (!plan.shouldCompact) return;
       const slice = fullMessages.slice(prevCovered, plan.targetCoveredCount);
       const save = async (memorySummary: string) => {
@@ -818,6 +831,7 @@ export function ChatPanel() {
     const saveSub = (next: ChatMessage[]) => setSubStack((stack) => stack.map((f) => (f.id === sub?.id ? { ...f, messages: next } : f)));
     let out = '';
     let requestHasImages = attached.length > 0;
+    let usedPaperMode: ChatContextTrace['paperMode'] = 'none';
     stickToBottomRef.current = true;
     isAtBottomRef.current = true;
     setIsAtBottom(true);
@@ -870,6 +884,7 @@ export function ChatPanel() {
           selectedPages = built.selectedPages;
           totalPages = built.totalPages;
         }
+        const cacheFriendly = paperMode === 'full' && !opts.recoveredFromOverflow;
         const compacted = sub
           ? buildSubSessionChatHistory(history, sub.seed, {
               recentPrior: opts.recentPrior,
@@ -879,7 +894,7 @@ export function ChatPanel() {
               memorySummary: existingMemorySummary,
               memoryCoveredCount: existingMemoryCovered,
               pinnedRules,
-              recentPrior: opts.recentPrior,
+              ...(cacheFriendly ? { cacheFriendly: true } : { recentPrior: opts.recentPrior }),
               stripCurrentImages: opts.stripCurrentImages,
             });
         const apiHistory = prepareMultimodalHistory(compacted.apiMessages);
@@ -908,7 +923,7 @@ export function ChatPanel() {
         return { messages: [{ role: 'system' as const, content: system }, ...apiHistory], trace };
       };
 
-      const run = async (opts: Parameters<typeof buildAttempt>[0]) => {
+      const run = async (opts: Parameters<typeof buildAttempt>[0]): Promise<ChatContextTrace['paperMode']> => {
         const attempt = buildAttempt(opts);
         if (!sub) setLastTrace({ chatId: id, trace: attempt.trace });
         setStage('waiting');
@@ -920,10 +935,11 @@ export function ChatPanel() {
           out += d;
           smoother.push(d);
         }
+        return attempt.trace.paperMode;
       };
 
       try {
-        await run({
+        usedPaperMode = await run({
           ctxMode: effectiveCtxMode,
           ragBudget: effectiveCtxMode === 'smart' ? SMART_CONTEXT_BUDGET_CHARS : 52_000,
           frontPages: effectiveCtxMode === 'smart' ? 1 : 3,
@@ -936,7 +952,7 @@ export function ChatPanel() {
         if (out || ctrl.signal.aborted || !isContextOverflowError(reason)) throw e;
         const stripCurrentImages = isImagePayloadOverflowError(reason) || effectiveCtxMode === 'none';
         requestHasImages &&= !stripCurrentImages;
-        await run({
+        usedPaperMode = await run({
           ctxMode: effectiveCtxMode === 'none' ? 'none' : 'smart',
           ragBudget: OVERFLOW_RECOVERY_BUDGET_CHARS,
           frontPages: 1,
@@ -962,7 +978,7 @@ export function ChatPanel() {
       try {
         // update (not put): if the chat was deleted meanwhile it stays deleted
         await db.chats.update(id, { messages: nextMessages, updatedAt: Date.now() });
-        void runCompaction(id, nextMessages, existingMemorySummary, existingMemoryCovered, false);
+        void runCompaction(id, nextMessages, existingMemorySummary, existingMemoryCovered, false, usedPaperMode === 'full');
       } catch (e) {
         setError(`这条回答没能存到本机：${describeError(e)}`);
       }

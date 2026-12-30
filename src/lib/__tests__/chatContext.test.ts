@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../providers/types';
 import {
+  CACHE_FRIENDLY_COMPACT_TRIGGER_MESSAGES,
+  CACHE_FRIENDLY_COMPACT_TRIGGER_TOKENS,
+  CACHE_FRIENDLY_MAX_EPOCH_MESSAGES,
   COMPACT_TRIGGER_TOKENS,
   MAX_INSTANT_MEMORY_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
@@ -328,5 +331,104 @@ describe('DeepSeek Harness-inspired chatContext helpers', () => {
     expect(mem).not.toContain('  →');
     expect(mem).toContain('- Q2 [图]');
     expect(mem).not.toMatch(/\[图\]\s+$/m);
+  });
+
+  it('keeps epoch history strictly append-only and defers compaction when cacheFriendly is enabled', () => {
+    const turns: ChatMessage[] = [];
+    let prevPrefix: ChatMessage[] | null = null;
+    for (let i = 1; i <= 5; i++) {
+      turns.push({ role: 'user', content: `问题 ${i}` });
+      const res = buildCompactedChatHistory(turns, {
+        memoryCoveredCount: 0,
+        cacheFriendly: true,
+      });
+      expect(res.hasCheckpoint).toBe(false);
+      expect(res.uncoveredCount).toBe(0);
+      if (prevPrefix) {
+        expect(res.apiMessages.slice(0, prevPrefix.length)).toEqual(prevPrefix);
+      }
+      prevPrefix = res.apiMessages.slice();
+      turns.push({ role: 'assistant', content: `回答 ${i}` });
+      prevPrefix.push({ role: 'assistant', content: `回答 ${i}` });
+    }
+
+    // With a frozen checkpoint covering the first 2 messages, subsequent turns remain strictly append-only
+    const afterCompaction: ChatMessage[] = [
+      { role: 'user', content: '旧问 1' },
+      { role: 'assistant', content: '旧答 1' },
+    ];
+    let cpPrefix: ChatMessage[] | null = null;
+    for (let i = 2; i <= 4; i++) {
+      afterCompaction.push({ role: 'user', content: `新问 ${i}` });
+      const res = buildCompactedChatHistory(afterCompaction, {
+        memorySummary: '- Q1 旧问 1 → 旧答 1',
+        memoryCoveredCount: 2,
+        cacheFriendly: true,
+      });
+      expect(res.hasCheckpoint).toBe(true);
+      expect(res.uncoveredCount).toBe(0);
+      if (cpPrefix) {
+        expect(res.apiMessages.slice(0, cpPrefix.length)).toEqual(cpPrefix);
+      }
+      cpPrefix = res.apiMessages.slice();
+      afterCompaction.push({ role: 'assistant', content: `新答 ${i}` });
+      cpPrefix.push({ role: 'assistant', content: `新答 ${i}` });
+    }
+
+    // Auto-compaction stays deferred during an active cache-friendly epoch
+    const shortEpoch: ChatMessage[] = Array.from({ length: 8 }, (_, i) => ({
+      role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `短消息 ${i}`,
+    }));
+    expect(evaluateCompactionPlan(shortEpoch, 0, { mode: 'instant', cacheFriendly: true }).shouldCompact).toBe(false);
+    expect(evaluateCompactionPlan(shortEpoch, 0, { mode: 'instant', cacheFriendly: true, manual: true }).shouldCompact).toBe(true);
+
+    // Triggers once message count or token budget hits the epoch threshold
+    const longEpoch: ChatMessage[] = Array.from({ length: CACHE_FRIENDLY_COMPACT_TRIGGER_MESSAGES + 2 }, (_, i) => ({
+      role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `消息 ${i}`,
+    }));
+    expect(evaluateCompactionPlan(longEpoch, 0, { mode: 'instant', cacheFriendly: true }).shouldCompact).toBe(true);
+
+    // Four folded long turns (8 pending messages < 12) exceed the 4500-token epoch threshold
+    const heavyEpoch: ChatMessage[] = [
+      ...Array.from({ length: 4 }, (_, i) => [
+        { role: 'user' as const, content: `长推导问题 ${i}` },
+        { role: 'assistant' as const, content: '推'.repeat(2000) },
+      ]).flat(),
+      { role: 'user', content: '下一问' },
+      { role: 'assistant', content: '答' },
+    ];
+    expect(evaluateCompactionPlan(heavyEpoch, 0, { mode: 'instant', cacheFriendly: true }).pendingTokens).toBeGreaterThanOrEqual(
+      CACHE_FRIENDLY_COMPACT_TRIGGER_TOKENS,
+    );
+    expect(evaluateCompactionPlan(heavyEpoch, 0, { mode: 'instant', cacheFriendly: true }).shouldCompact).toBe(true);
+
+    // Unified first-turn pinnedRules checkpoint stays byte-identical on turn 2+
+    const r1 = buildCompactedChatHistory([{ role: 'user', content: '第 1 问' }], {
+      pinnedRules: '- 不要跳步',
+      cacheFriendly: true,
+    });
+    const r2 = buildCompactedChatHistory(
+      [
+        { role: 'user', content: '第 1 问' },
+        { role: 'assistant', content: '第 1 答' },
+        { role: 'user', content: '第 2 问' },
+      ],
+      { pinnedRules: '- 不要跳步', cacheFriendly: true },
+    );
+    expect(r2.apiMessages.slice(0, r1.apiMessages.length)).toEqual(r1.apiMessages);
+
+    // Hard safety ceiling prevents unbounded history replay when compaction fails or memory is cleared
+    const runaway: ChatMessage[] = Array.from({ length: CACHE_FRIENDLY_MAX_EPOCH_MESSAGES + 9 }, (_, i) => ({
+      role: i % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `消息 ${i}`,
+    }));
+    const bounded = buildCompactedChatHistory(runaway, {
+      memoryCoveredCount: 0,
+      cacheFriendly: true,
+    });
+    // Bounded sliding fallback: at most checkpoint pair (2) + recent prior turn (2) + current (1)
+    expect(bounded.apiMessages.length).toBeLessThanOrEqual(5);
   });
 });
