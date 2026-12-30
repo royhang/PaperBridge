@@ -405,6 +405,19 @@
     rotate: -30deg;
   }
 
+  .strip-mode {
+    width: var(--h);
+    font-size: var(--fs-1);
+    font-weight: var(--w-2);
+  }
+
+  .eraser-dot {
+    width: var(--eraser-dot);
+    height: var(--eraser-dot);
+    border: 1.5px solid currentColor;
+    border-radius: 50%;
+  }
+
   .findbar {
     position: absolute;
     z-index: 7;

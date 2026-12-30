@@ -199,6 +199,26 @@
     translate: -50% 8px;
   }
 
+  .toast[data-has-action] {
+    pointer-events: auto;
+    padding-right: 10px;
+  }
+
+  .toast-act {
+    flex: none;
+    margin-left: 4px;
+    padding: 2px 8px;
+    border-radius: min(var(--r-ctl), 4px);
+    color: var(--invert-ink);
+    font-weight: var(--w-2);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .toast-act:hover {
+    opacity: 0.85;
+  }
+
   @starting-style {
     .toast {
       opacity: 0;

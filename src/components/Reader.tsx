@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { db } from '../db/db';
+import { clearAnnotationUndo, undoAnnotation } from '../lib/annotationUndo';
 import { openSettings } from '../lib/nav';
+import { toast } from '../ui/feedback';
 import { openPdf, type PDFLoadingTask } from '../pdf/loader';
 import { getFullTextLiveState, invalidateTranslations, stopFullText } from '../services/fulltext';
 import { ensurePdfBlobDownloaded } from '../services/sync';
@@ -152,7 +154,10 @@ export function Reader({ docId, active = true }: { docId: string; active?: boole
         });
         useTabs.getState().updateTab(docId, { page: st.currentPage });
       }
-      if (!stillOpen) stopFullText(docId);
+      if (!stillOpen) {
+        stopFullText(docId);
+        clearAnnotationUndo(docId);
+      }
       if (st.docId === docId) st.close();
       if (freshTask && !getWarmPdf(docId)) void freshTask.destroy();
     };
@@ -337,7 +342,17 @@ function useReaderKeys(active: boolean) {
         e.preventDefault();
         return;
       }
-      if (/^(INPUT|TEXTAREA|SELECT)$/.test((e.target as HTMLElement).tagName) || !cmd) return;
+      const target = e.target as HTMLElement;
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable || !cmd) return;
+      if (!e.shiftKey && e.key.toLowerCase() === 'z' && st.docId) {
+        // CropLayer owns Ctrl/Cmd+Z while cropping or annotating a crop box.
+        if (st.cropMode || st.cropDraft) return;
+        e.preventDefault();
+        void undoAnnotation(st.docId).then((msg) => {
+          if (msg) toast(msg, 'undo');
+        });
+        return;
+      }
       if (e.key === '=' || e.key === '+') {
         e.preventDefault();
         st.setScale(st.scale * 1.1);

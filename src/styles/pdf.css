@@ -266,6 +266,13 @@
     cursor: cell;
   }
 
+  .ink-eraser-cursor {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.5;
+    pointer-events: none;
+  }
+
   .ink-hl-group {
     opacity: 0.35;
     mix-blend-mode: var(--layer-blend);

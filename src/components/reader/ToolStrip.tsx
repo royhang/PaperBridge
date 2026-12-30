@@ -1,39 +1,112 @@
 import { useRef, useState, type CSSProperties } from 'react';
 import { db } from '../../db/db';
-import { HL_COLORS, inkStrokeLayer, PEN_COLORS, PEN_WIDTHS } from '../../lib/ink';
+import { commitAnnotationOp, undoAnnotation } from '../../lib/annotationUndo';
+import { ERASER_SIZES, HL_COLORS, inkStrokeLayer, PEN_COLORS, PEN_WIDTHS } from '../../lib/ink';
 import { useReader, type InkTool } from '../../store/reader';
 import { useTheme } from '../../theme/runtime';
-import { confirmAction } from '../../ui/feedback';
+import { confirmAction, toast } from '../../ui/feedback';
 import { Icon, type IconName } from '../../ui/Icon';
 import { Menu, MenuItem, MenuLine } from '../../ui/Menu';
 import { PageBox, ZoomBox } from './PageTools';
 
-const TOOLS: { id: Exclude<InkTool, 'none'>; icon: IconName; label: string }[] = [
+const TOOLS: { id: Exclude<InkTool, 'none'>; icon: IconName; label: string; tip?: string }[] = [
   { id: 'highlighter', icon: 'highlight', label: '荧光笔' },
   { id: 'pen', icon: 'pen', label: '手写' },
-  { id: 'eraser', icon: 'eraser', label: '橡皮' },
+  { id: 'eraser', icon: 'eraser', label: '橡皮', tip: '橡皮（可擦除手写与高亮）' },
 ];
 
-/** 当前页、当前看的这一面（原文或译文）上的手写，按先后排 */
-async function strokesHere() {
-  const { docId, currentPage, viewMode } = useReader.getState();
-  if (!docId) return [];
-  const rows = await db.inks.where('[docId+pageIndex]').equals([docId, currentPage]).sortBy('createdAt');
-  return viewMode === 'dual' ? rows : rows.filter((r) => inkStrokeLayer(r) === viewMode);
-}
-
 async function undo() {
-  const last = (await strokesHere()).at(-1);
-  if (last) await db.inks.delete(last.id);
+  const { docId } = useReader.getState();
+  if (!docId) return;
+  const msg = await undoAnnotation(docId);
+  if (msg) toast(msg, 'undo');
+  else toast('暂无可撤销的操作', 'info');
 }
 
 async function clearPage() {
-  const rows = await strokesHere();
+  const { docId, currentPage, viewMode } = useReader.getState();
+  if (!docId) return;
+  const initial = await db.inks.where('[docId+pageIndex]').equals([docId, currentPage]).sortBy('createdAt');
+  const rows = viewMode === 'dual' ? initial : initial.filter((r) => inkStrokeLayer(r) === viewMode);
   if (!rows.length) return;
-  const { currentPage } = useReader.getState();
-  if (await confirmAction({ title: `清空第 ${currentPage + 1} 页的手写？`, body: `当前页共 ${rows.length} 笔，此操作不可恢复。`, confirm: '清空', danger: true })) {
-    await db.inks.bulkDelete(rows.map((r) => r.id));
+  const confirmedIds = rows.map((r) => r.id);
+  if (await confirmAction({ title: `清空第 ${currentPage + 1} 页的手写？`, body: `当前页共 ${rows.length} 笔，清空后可点击撤销恢复。`, confirm: '清空', danger: true })) {
+    let deletedRows: typeof rows = [];
+    const { undoId, promise } = commitAnnotationOp(
+      docId,
+      () =>
+        db.transaction('rw', db.inks, async () => {
+          deletedRows = [];
+          const liveArr = await db.inks.bulkGet(confirmedIds);
+          const target = liveArr.filter((r): r is (typeof rows)[number] => Boolean(r));
+          if (!target.length) return;
+          deletedRows = target;
+          await db.inks.bulkDelete(target.map((r) => r.id));
+        }),
+      () =>
+        deletedRows.length
+          ? {
+              kind: 'erase-batch',
+              beforeInks: deletedRows,
+              addedInkIds: [],
+              beforeNotes: [],
+              partialInkIds: [],
+              partialNoteIds: [],
+            }
+          : null,
+    );
+    await promise;
+    if (deletedRows.length) {
+      toast('已清空本页手写', 'trash', { label: '撤销', onClick: () => void undoAnnotation(docId, undoId) });
+    }
   }
+}
+
+function EraserOptions() {
+  const { eraserMode, eraserSize, setEraserMode, setEraserSize } = useReader();
+  return (
+    <>
+      <div className="strip-g" role="group" aria-label="橡皮模式">
+        <button
+          type="button"
+          className="tool sm strip-mode"
+          aria-label="按笔画擦除"
+          data-tip="按笔画擦除（整笔/整条高亮）"
+          aria-pressed={eraserMode === 'stroke'}
+          onClick={() => setEraserMode('stroke')}
+        >
+          笔画
+        </button>
+        <button
+          type="button"
+          className="tool sm strip-mode"
+          aria-label="按像素擦除"
+          data-tip="按像素擦除（局部擦除）"
+          aria-pressed={eraserMode === 'pixel'}
+          onClick={() => setEraserMode('pixel')}
+        >
+          像素
+        </button>
+      </div>
+      {eraserMode === 'pixel' && (
+        <div className="strip-g" role="group" aria-label="橡皮大小">
+          {ERASER_SIZES.map((s) => (
+            <button
+              key={s.v}
+              type="button"
+              className="tool sm"
+              aria-label={`橡皮${s.label}`}
+              data-tip={`橡皮大小：${s.label}`}
+              aria-pressed={eraserSize === s.v}
+              onClick={() => setEraserSize(s.v)}
+            >
+              <i className="eraser-dot" style={{ '--eraser-dot': `${s.dot}px` } as CSSProperties} />
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
 }
 
 function PenOptions({ tool }: { tool: 'pen' | 'highlighter' }) {
@@ -71,7 +144,7 @@ export function ToolStrip() {
     <div className="strip" role="toolbar" aria-label="标注" aria-orientation="vertical" data-tip-side="right">
       <div className="strip-g">
         {TOOLS.map((t) => (
-          <button key={t.id} type="button" className="tool" aria-label={t.label} data-tip={t.label} aria-pressed={inkTool === t.id} onClick={() => setInkTool(inkTool === t.id ? 'none' : t.id)}>
+          <button key={t.id} type="button" className="tool" aria-label={t.label} data-tip={t.tip ?? t.label} aria-pressed={inkTool === t.id} onClick={() => setInkTool(inkTool === t.id ? 'none' : t.id)}>
             <Icon name={t.icon} on={inkTool === t.id} />
           </button>
         ))}
@@ -80,9 +153,10 @@ export function ToolStrip() {
         </button>
       </div>
       {(inkTool === 'pen' || inkTool === 'highlighter') && <PenOptions tool={inkTool} />}
+      {inkTool === 'eraser' && <EraserOptions />}
       {drawing && (
         <div className="strip-g">
-          <button type="button" className="tool" aria-label="撤销最后一笔" data-tip="撤销最后一笔" onClick={() => void undo()}>
+          <button type="button" className="tool" aria-label="撤销" data-tip="撤销 (Ctrl/Cmd+Z)" onClick={() => void undo()}>
             <Icon name="undo" />
           </button>
           <button ref={moreRef} type="button" className="tool" aria-label="手写选项" data-tip="手写选项" aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>

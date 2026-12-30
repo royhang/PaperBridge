@@ -1,6 +1,8 @@
-import { db, uid, type HighlightColor } from '../../db/db';
+import { db, uid, type HighlightColor, type NoteRecord } from '../../db/db';
+import { commitAnnotationOp, undoAnnotation } from '../../lib/annotationUndo';
 import { HIGHLIGHTS } from '../../lib/highlights';
 import { useReader, type SelectionInfo } from '../../store/reader';
+import { toast } from '../../ui/feedback';
 import { useSettings } from '../../store/settings';
 import { FloatingBar, TapButton } from '../../ui/FloatingBar';
 import { Icon } from '../../ui/Icon';
@@ -23,8 +25,9 @@ function Bar({ sel, docId }: { sel: SelectionInfo; docId: string }) {
   const pin = { pageIndex: sel.pageIndex, rects: sel.rects, layer: sel.layer };
   const highlight = (color: HighlightColor) => {
     const now = Date.now();
-    void db.notes.add({
-      id: uid(),
+    const id = uid();
+    const note: NoteRecord = {
+      id,
       docId,
       pageIndex: sel.pageIndex,
       ...(sel.layer === 'translated' ? { layer: 'translated' as const } : {}),
@@ -34,7 +37,28 @@ function Bar({ sel, docId }: { sel: SelectionInfo; docId: string }) {
       comment: '',
       createdAt: now,
       updatedAt: now,
-    });
+    };
+    let committed = false;
+    const { undoId, promise } = commitAnnotationOp(
+      docId,
+      async () => {
+        await db.notes.add(note);
+        committed = true;
+      },
+      { kind: 'add-note', noteId: id, createdNote: note },
+    );
+    void promise
+      .then(() => {
+        if (committed) {
+          toast('已添加高亮', 'highlight', {
+            label: '撤销',
+            onClick: () => void undoAnnotation(docId, undoId),
+          });
+        }
+      })
+      .catch((err) => {
+        console.error('highlight add failed', err);
+      });
   };
   return (
     <FloatingBar x={sel.anchor.x} top={sel.anchor.y} bottom={sel.anchor.bottom ?? sel.anchor.y} label="选中的文字">

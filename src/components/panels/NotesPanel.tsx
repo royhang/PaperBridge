@@ -1,6 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useState } from 'react';
 import { db, type HighlightColor, type NoteRecord } from '../../db/db';
+import { commitAnnotationOp, enqueueAnnotationMutation, undoAnnotation } from '../../lib/annotationUndo';
 import { HIGHLIGHTS } from '../../lib/highlights';
 import { exportNotes } from '../../services/export';
 import { describeError, translateText } from '../../services/translate';
@@ -60,7 +61,15 @@ function NoteItem({ note }: { note: NoteRecord }) {
   if (draft === note.comment) setDraft(null);
   const [busy, setBusy] = useState(false);
   const layer = note.layer ?? 'original';
-  const save = (patch: Partial<NoteRecord>) => db.notes.update(note.id, { ...patch, updatedAt: Date.now() });
+  const save = (patch: Partial<NoteRecord>) =>
+    enqueueAnnotationMutation(() =>
+      db.transaction('rw', db.notes, async () => {
+        const fresh = await db.notes.get(note.id);
+        if (!fresh) return;
+        const ts = Math.max(Date.now(), (fresh.updatedAt ?? fresh.createdAt ?? 0) + 1);
+        await db.notes.update(note.id, { ...patch, updatedAt: ts });
+      }),
+    );
 
   const jump = async () => {
     const st = useReader.getState();
@@ -80,8 +89,28 @@ function NoteItem({ note }: { note: NoteRecord }) {
     }
   };
   const remove = async () => {
-    await db.notes.delete(note.id);
-    toast('笔记已删除', 'trash');
+    if (docId) {
+      let deleted: NoteRecord | null = null;
+      const { undoId, promise } = commitAnnotationOp(
+        docId,
+        () =>
+          db.transaction('rw', db.notes, async () => {
+            deleted = null;
+            const fresh = await db.notes.get(note.id);
+            if (!fresh) return;
+            deleted = fresh;
+            await db.notes.delete(note.id);
+          }),
+        () => (deleted ? { kind: 'delete-note', note: deleted } : null),
+      );
+      await promise;
+      if (deleted) {
+        toast('笔记已删除', 'trash', { label: '撤销', onClick: () => void undoAnnotation(docId, undoId) });
+      }
+    } else {
+      await enqueueAnnotationMutation(() => db.notes.delete(note.id));
+      toast('笔记已删除', 'trash');
+    }
   };
 
   return (
@@ -105,7 +134,34 @@ function NoteItem({ note }: { note: NoteRecord }) {
         </button>
         <span className="note-acts">
           {HIGHLIGHTS.filter((h) => h.id !== note.color).map((h) => (
-            <button key={h.id} type="button" className="swatch" data-c={h.id} aria-label={`换成${h.name}`} data-tip={`换成${h.name}`} onClick={() => void save({ color: h.id })} />
+            <button
+              key={h.id}
+              type="button"
+              className="swatch"
+              data-c={h.id}
+              aria-label={`换成${h.name}`}
+              data-tip={`换成${h.name}`}
+              onClick={() => {
+                if (docId) {
+                  let beforeColor: HighlightColor | null = null;
+                  void commitAnnotationOp(
+                    docId,
+                    () =>
+                      db.transaction('rw', db.notes, async () => {
+                        beforeColor = null;
+                        const fresh = await db.notes.get(note.id);
+                        if (!fresh || fresh.color === h.id) return;
+                        const ts = Math.max(Date.now(), (fresh.updatedAt ?? fresh.createdAt ?? 0) + 1);
+                        const changed = await db.notes.update(note.id, { color: h.id, updatedAt: ts });
+                        if (changed > 0) beforeColor = fresh.color;
+                      }),
+                    () => (beforeColor ? { kind: 'update-note-color', noteId: note.id, beforeColor, afterColor: h.id } : null),
+                  ).promise;
+                } else {
+                  void save({ color: h.id });
+                }
+              }}
+            />
           ))}
           <button type="button" className="tool sm" aria-label="翻译这段" data-tip="翻译这段" disabled={busy} onClick={() => void translate()}>
             {busy ? <span className="spin" /> : <Icon name="translate" size="sm" />}

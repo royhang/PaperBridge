@@ -142,6 +142,7 @@ export const PageView = memo(function PageView({ index, size, box, scale, pdf, d
   const canvasHolder = useRef<HTMLDivElement>(null);
   const textHolder = useRef<HTMLDivElement>(null);
   const [drawn, setDrawn] = useState(false);
+  const [draftNotes, setDraftNotes] = useState<NoteRecord[] | null>(null);
   const { ref, near } = useNear(observe, index, onNear, () => setDrawn(false));
   const sheetRef = useCallback((el: HTMLDivElement | null) => onRef(index, el), [onRef, index]);
 
@@ -185,7 +186,7 @@ export const PageView = memo(function PageView({ index, size, box, scale, pdf, d
     >
       <div ref={canvasHolder} />
       {!drawn && <div className="page-no">{index + 1}</div>}
-      <Highlights notes={notes} />
+      <Highlights notes={draftNotes ?? notes} />
       <PinnedSelection index={index} layer="original" />
       {hits && hits.length > 0 && (
         <div className="layer">
@@ -193,7 +194,7 @@ export const PageView = memo(function PageView({ index, size, box, scale, pdf, d
         </div>
       )}
       <div ref={textHolder} />
-      <InkLayer docId={docId} pageIndex={index} layer="original" width={w} height={h} scale={scale} strokes={inks} />
+      <InkLayer docId={docId} pageIndex={index} layer="original" width={w} height={h} scale={scale} strokes={inks} notes={notes} onDraftNotes={setDraftNotes} />
       {near && <FocusedParagraph index={index} scale={scale} />}
     </Frame>
   );
@@ -205,6 +206,7 @@ export const TransPageView = memo(function TransPageView({ index, size, box, sca
   const textHolder = useRef<HTMLDivElement>(null);
   const [drawnFrom, setDrawnFrom] = useState<Uint8Array | 'original' | null>(null);
   const [transPage, setTransPage] = useState<PageProxy | null>(null);
+  const [draftNotes, setDraftNotes] = useState<NoteRecord[] | null>(null);
   const { ref, near } = useNear(observe, index, onNear, () => {
     setTransPage(null);
     setDrawnFrom(null);
@@ -302,10 +304,10 @@ export const TransPageView = memo(function TransPageView({ index, size, box, sca
       }
     >
       <div ref={canvasHolder} />
-      <Highlights notes={notes} />
+      <Highlights notes={draftNotes ?? notes} />
       <PinnedSelection index={index} layer="translated" />
       <div ref={textHolder} />
-      <InkLayer docId={docId} pageIndex={index} layer="translated" disabled={!shown} width={w} height={h} scale={scale} strokes={inks} />
+      <InkLayer docId={docId} pageIndex={index} layer="translated" disabled={!shown} width={w} height={h} scale={scale} strokes={inks} notes={notes} onDraftNotes={setDraftNotes} />
       {shown && !drawn && <div className="page-no">{index + 1}</div>}
       {!shown &&
         (st || looked === transVersion ? (

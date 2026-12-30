@@ -11,10 +11,16 @@ export interface Ask {
   done: (value: string | null) => void;
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 interface Toast {
   text: string;
   icon: IconName;
   seq: number;
+  action?: ToastAction;
 }
 
 export const useFeedback = create<{ ask: Ask | null; toast: Toast | null }>()(() => ({ ask: null, toast: null }));
@@ -38,8 +44,11 @@ export function askText(o: { title: string; label: string; value?: string; confi
 let seq = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-export function toast(text: string, icon: IconName = 'check') {
+export function toast(text: string, icon: IconName = 'check', action?: ToastAction) {
   clearTimeout(timer);
-  useFeedback.setState({ toast: { text, icon, seq: ++seq } });
-  timer = setTimeout(() => useFeedback.setState({ toast: null }), Math.min(6000, 1800 + text.length * 60));
+  useFeedback.setState({ toast: { text, icon, seq: ++seq, action } });
+  const ms = action
+    ? Math.max(4200, Math.min(7000, 2400 + text.length * 60))
+    : Math.min(6000, 1800 + text.length * 60);
+  timer = setTimeout(() => useFeedback.setState({ toast: null }), ms);
 }

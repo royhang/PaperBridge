@@ -1,18 +1,23 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import '../styles/pdf.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { db, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
+import { db, type HighlightColor, type InkStroke, type InkTarget, type NoteRecord } from '../db/db';
+import { commitAnnotationOp, undoAnnotation } from '../lib/annotationUndo';
 import { clampReaderScale, COMFORT_SCALE, computeFitPreviewTransform, computeFitWidthScale, PAGE_GAP } from '../lib/fitWidth';
+import { HIGHLIGHTS } from '../lib/highlights';
 import { inkStrokeLayer } from '../lib/ink';
 import type { PdfSearchMatch } from '../lib/pdfSearch';
 import { extractColumnSelectionText, pageLayerOf } from '../lib/pdfTextSelection';
 import { viewerRootMargin } from '../lib/perf';
-import { noteLayer, resolveSelectionTarget } from '../lib/selection';
+import { noteHitsPoint, noteLayer, resolveSelectionTarget } from '../lib/selection';
 import { cleanSelectedText } from '../lib/text';
 import { useReader } from '../store/reader';
 import { useSettings } from '../store/settings';
 import { useTabs } from '../store/tabs';
 import { useTheme } from '../theme/runtime';
+import { toast } from '../ui/feedback';
+import { FloatingBar, TapButton } from '../ui/FloatingBar';
+import { Icon } from '../ui/Icon';
 import { PageView, TransPageView, type PageSize } from './pdf/Page';
 import { Pager } from './pdf/Pager';
 import { useMargins } from './pdf/useMargins';
@@ -83,6 +88,9 @@ export function PdfView() {
   const drawing = useReader((s) => s.inkTool === 'pen');
   const searchMatches = useReader((s) => s.searchMatches);
   const activeHit = useReader((s) => s.searchActiveIndex);
+  const selection = useReader((s) => s.selection);
+  const inkTool = useReader((s) => s.inkTool);
+  const cropMode = useReader((s) => s.cropMode);
   const visible = useTabs((s) => s.active.kind === 'doc');
   const immersed = useReader((s) => s.focusMode);
   const crop = useTheme((s) => s.crop);
@@ -90,6 +98,24 @@ export function PdfView() {
   const animated = useTheme((s) => s.animated);
   const pager = useTheme((s) => s.layout.pager);
   const { setScale, setCurrentPage, setSelection, applyFitScale } = useReader.getState();
+
+  const clickStartRef = useRef<{ x: number; y: number; hadSel: boolean } | null>(null);
+  const highlightCtxKey = `${scale}:${viewMode}`;
+  const [highlightState, setHighlightState] = useState<{ noteId: string; anchor: { x: number; y: number; bottom: number }; key: string } | null>(null);
+  const activeHighlight =
+    highlightState && highlightState.key === highlightCtxKey && !selection && inkTool === 'none' && !cropMode
+      ? highlightState
+      : null;
+
+  useEffect(() => {
+    return useReader.subscribe((st, prev) => {
+      const disabled = Boolean(st.selection) || st.inkTool !== 'none' || st.cropMode;
+      const wasDisabled = Boolean(prev.selection) || prev.inkTool !== 'none' || prev.cropMode;
+      if ((disabled && !wasDisabled) || st.scale !== prev.scale || st.viewMode !== prev.viewMode) {
+        setHighlightState(null);
+      }
+    });
+  }, []);
 
   const viewerRef = useRef<HTMLDivElement>(null);
   const pagesRef = useRef<HTMLDivElement>(null);
@@ -192,6 +218,7 @@ export function PdfView() {
   const onScroll = useCallback(() => {
     clearTimeout(readTimerRef.current);
     if (useReader.getState().selection) setSelection(null);
+    setHighlightState((prev) => (prev ? null : prev));
     raf.current ||= requestAnimationFrame(() => {
       raf.current = 0;
       const c = viewerRef.current;
@@ -286,6 +313,75 @@ export function PdfView() {
     setSelection(null);
   }, [scale, viewMode, setSelection]);
 
+  useEffect(() => {
+    if (!activeHighlight) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHighlightState(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeHighlight]);
+
+  const activeNote = useMemo(
+    () => (activeHighlight ? notes?.find((n) => n.id === activeHighlight.noteId) ?? null : null),
+    [activeHighlight, notes],
+  );
+
+  const onViewerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    clickStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      hadSel: !(window.getSelection()?.isCollapsed ?? true),
+    };
+  };
+
+  const onViewerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const start = clickStartRef.current;
+    clickStartRef.current = null;
+    const st = useReader.getState();
+    if (st.inkTool !== 'none' || st.cropMode) return;
+    if (!start || start.hadSel || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
+    if (!(window.getSelection()?.isCollapsed ?? true)) return;
+
+    const target = e.target as Element | null;
+    const pageEl = target?.closest('.page');
+    if (!pageEl || !notes?.length) {
+      setHighlightState(null);
+      return;
+    }
+    const layer: InkTarget = pageEl.classList.contains('page-trans') ? 'translated' : 'original';
+    const rawIdx = pageEl.getAttribute(layer === 'translated' ? 'data-trans-page' : 'data-page');
+    const pageIndex = rawIdx !== null ? Number(rawIdx) : -1;
+    const sheetEl = sheets.current[layer][pageIndex];
+    if (pageIndex < 0 || !sheetEl) {
+      setHighlightState(null);
+      return;
+    }
+    const box = sheetEl.getBoundingClientRect();
+    if (!(box.width > 0 && box.height > 0)) return;
+    const nx = (e.clientX - box.left) / box.width;
+    const ny = (e.clientY - box.top) / box.height;
+    const hit = notes
+      .filter((n) => n.pageIndex === pageIndex && noteLayer(n) === layer && noteHitsPoint(n, nx, ny, 0.004, 0.004))
+      .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt))[0];
+    if (!hit || !hit.rects.length) {
+      setHighlightState(null);
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const r of hit.rects) {
+      minX = Math.min(minX, box.left + r.x * box.width);
+      maxX = Math.max(maxX, box.left + (r.x + r.w) * box.width);
+      minY = Math.min(minY, box.top + r.y * box.height);
+      maxY = Math.max(maxY, box.top + (r.y + r.h) * box.height);
+    }
+    setHighlightState({ noteId: hit.id, anchor: { x: (minX + maxX) / 2, y: minY, bottom: maxY }, key: highlightCtxKey });
+  };
+
   const panels = `${outlineOpen}:${sideOpen}`;
   const lastPanels = useRef(panels);
   const settle = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -336,6 +432,7 @@ export function PdfView() {
       last = width;
       // 页面居中的位置变了，浮在字上面的工具条对不上了
       setSelection(null);
+      setHighlightState(null);
       if (!shown || useReader.getState().fit === 'off') return;
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => live.current.previewFit());
@@ -537,6 +634,8 @@ export function PdfView() {
         tabIndex={-1}
         data-ready={ready || undefined}
         onScroll={onScroll}
+        onPointerDown={onViewerPointerDown}
+        onClick={onViewerClick}
         onMouseUp={(e) => {
           if (e.button === 0) scheduleReadSelection(10);
         }}
@@ -556,6 +655,84 @@ export function PdfView() {
           })}
         </div>
       </div>
+      {activeHighlight && activeNote && (
+        <FloatingBar x={activeHighlight.anchor.x} top={activeHighlight.anchor.y} bottom={activeHighlight.anchor.bottom} label="高亮操作">
+          {HIGHLIGHTS.map((h) => (
+            <TapButton
+              key={h.id}
+              className="swatch"
+              data-c={h.id}
+              aria-label={`换成${h.name}`}
+              aria-pressed={activeNote.color === h.id}
+              data-tip={`换成${h.name}`}
+              onTap={() => {
+                if (activeNote.color !== h.id) {
+                  const noteId = activeNote.id;
+                  let beforeColor: HighlightColor | null = null;
+                  void commitAnnotationOp(
+                    docId,
+                    () =>
+                      db.transaction('rw', db.notes, async () => {
+                        beforeColor = null;
+                        const fresh = await db.notes.get(noteId);
+                        if (!fresh || fresh.color === h.id) return;
+                        const ts = Math.max(Date.now(), (fresh.updatedAt ?? fresh.createdAt ?? 0) + 1);
+                        const changed = await db.notes.update(noteId, { color: h.id, updatedAt: ts });
+                        if (changed > 0) beforeColor = fresh.color;
+                      }),
+                    () => (beforeColor ? { kind: 'update-note-color', noteId, beforeColor, afterColor: h.id } : null),
+                  ).promise;
+                }
+                setHighlightState(null);
+              }}
+            />
+          ))}
+          <i className="vr" />
+          <TapButton
+            className="tool"
+            onTap={() => {
+              const st = useReader.getState();
+              st.setSideTab('notes');
+              if (!st.sideOpen) st.toggleSide();
+              setHighlightState(null);
+            }}
+          >
+            笔记
+          </TapButton>
+          <TapButton
+            className="tool"
+            aria-label="删除高亮"
+            data-tip="删除高亮"
+            onTap={() => {
+              const noteId = activeNote.id;
+              let deleted: NoteRecord | null = null;
+              const { undoId, promise } = commitAnnotationOp(
+                docId,
+                () =>
+                  db.transaction('rw', db.notes, async () => {
+                    deleted = null;
+                    const fresh = await db.notes.get(noteId);
+                    if (!fresh) return;
+                    deleted = fresh;
+                    await db.notes.delete(noteId);
+                  }),
+                () => (deleted ? { kind: 'delete-note', note: deleted } : null),
+              );
+              setHighlightState(null);
+              void promise.then(() => {
+                if (deleted) {
+                  toast('已删除高亮', 'trash', {
+                    label: '撤销',
+                    onClick: () => void undoAnnotation(docId, undoId),
+                  });
+                }
+              });
+            }}
+          >
+            <Icon name="trash" size="sm" />
+          </TapButton>
+        </FloatingBar>
+      )}
       {pager && <Pager viewer={viewerRef} pages={sizes.length} />}
     </>
   );

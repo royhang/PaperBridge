@@ -100,9 +100,11 @@ export interface SyncStore {
 
   set: (patch: Partial<SyncStore>) => void;
   markDirty: (table: SyncTable, id: string) => void;
+  markDirtyBatch: (entries: Array<[SyncTable, string]>) => void;
   markSettingsDirty: (updatedAt?: number) => void;
   clearDirty: (sent: DirtyMap, sentDeletes: TombstoneMap, sentSettingsSeq: number) => void;
   recordDelete: (table: TombstoneTable, id: string, at?: number) => void;
+  recordDeletes: (entries: Array<[TombstoneTable, string, number?]>, at?: number) => void;
   enqueueUploads: (items: Array<{ hash: string; docId: string; title: string; size: number }>) => void;
   updateUpload: (hash: string, patch: Partial<BlobUploadItem>) => void;
   removeUpload: (hash: string) => void;
@@ -149,6 +151,21 @@ export const useSync = create<SyncStore>()(
               [table]: { ...(s.dirty[table] ?? {}), [id]: nextSeq },
             },
           };
+        }),
+      markDirtyBatch: (entries) =>
+        set((s) => {
+          if (!entries.length) return s;
+          const nextSeq = (s.dirtySeq || 0) + 1;
+          const nextDirty = { ...s.dirty };
+          const touched = new Set<SyncTable>();
+          for (const [table, id] of entries) {
+            if (!touched.has(table)) {
+              touched.add(table);
+              nextDirty[table] = { ...(s.dirty[table] ?? {}) };
+            }
+            nextDirty[table][id] = nextSeq;
+          }
+          return { dirtySeq: nextSeq, dirty: nextDirty };
         }),
       markSettingsDirty: (updatedAt = Date.now()) =>
         set((s) => {
@@ -202,6 +219,24 @@ export const useSync = create<SyncStore>()(
             [table]: { ...s.dirtyTombstones[table], [id]: Math.max(s.dirtyTombstones[table][id] ?? 0, at) },
           },
         })),
+      recordDeletes: (entries, at = Date.now()) =>
+        set((s) => {
+          if (!entries.length) return s;
+          const nextTombs = { ...s.tombstones };
+          const nextDirty = { ...s.dirtyTombstones };
+          const touched = new Set<TombstoneTable>();
+          for (const [table, id, itemAt] of entries) {
+            if (!touched.has(table)) {
+              touched.add(table);
+              nextTombs[table] = { ...s.tombstones[table] };
+              nextDirty[table] = { ...s.dirtyTombstones[table] };
+            }
+            const ts = itemAt ?? at;
+            nextTombs[table][id] = Math.max(nextTombs[table][id] ?? 0, ts);
+            nextDirty[table][id] = Math.max(nextDirty[table][id] ?? 0, ts);
+          }
+          return { tombstones: nextTombs, dirtyTombstones: nextDirty };
+        }),
       enqueueUploads: (items) =>
         set((s) => {
           if (!items.length) return s;

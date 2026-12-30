@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { clearAnnotationUndo } from '../lib/annotationUndo';
 import { maxWarmPdfs } from '../lib/perf';
 import type { PDFDocumentProxy, PDFLoadingTask } from '../pdf/loader';
 import type { PageDiag } from '../pdfout/translatePdf';
@@ -87,6 +88,7 @@ export function releaseWarmPdf(docId: string) {
     void entry.task.destroy();
   }
   snapshots.delete(docId);
+  clearAnnotationUndo(docId);
   evictFullTextHook?.(docId);
 }
 

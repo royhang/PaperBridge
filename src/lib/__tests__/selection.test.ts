@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { NoteRecord } from '../../db/db';
 import {
+  eraseNoteRectsByPixel,
   filterPageNotes,
   mergeVisualSelectionRects,
+  noteHitsPoint,
+  noteHitsSegment,
   noteLayer,
   resolveSelectionTarget,
   type ClientBox,
@@ -187,5 +190,146 @@ describe('PDF selection & dual-layer highlight helpers', () => {
     expect((bands[0].x + bands[0].w) * pageW).toBeCloseTo(270, 4);
     expect(bands[1].x * pageW).toBeCloseTo(320, 4);
     expect((bands[1].x + bands[1].w) * pageW).toBeCloseTo(540, 4);
+  });
+
+  it('keeps 4-row inline matrix bands distinct without inflating text or bridging across the matrix', () => {
+    const pageW = 600;
+    const pageH = 800;
+    // Asymmetric 4-row matrix where row 3 shares baseline with prose, plus tall parentheses
+    const bands = mergeVisualSelectionRects(
+      [
+        { left: 60, top: 300, width: 220, height: 18 }, // left prose: 五、... A =
+        { left: 290, top: 260, width: 80, height: 16 }, // row 1
+        { left: 290, top: 280, width: 80, height: 16 }, // row 2
+        { left: 290, top: 300, width: 80, height: 16 }, // row 3
+        { left: 290, top: 320, width: 80, height: 16 }, // row 4
+        { left: 282, top: 256, width: 10, height: 84 }, // tall left paren (should not merge into prose!)
+        { left: 372, top: 256, width: 10, height: 84 }, // tall right paren
+        { left: 386, top: 300, width: 110, height: 18 }, // right prose: 的完全 QR 分解.
+      ],
+      pageW,
+      pageH,
+    );
+    // All text/row bands stay tight vertically (no giant 84px band inflating prose or chopping rows)
+    const proseBand = bands.find((b) => Math.abs(b.x * pageW - 60) < 2);
+    expect(proseBand).toBeDefined();
+    expect(proseBand!.h * pageH).toBeLessThanOrEqual(22);
+    // No wide merged box spanning both delimiters and matrix rows
+    expect(bands.some((b) => b.w * pageW >= 90 && b.h * pageH > 40)).toBe(false);
+    // All 4 matrix rows keep readable height (row 4 not chopped to 6px)
+    const row4 = bands.find((b) => Math.abs(b.y * pageH - 320) < 2 && b.w * pageW >= 70);
+    expect(row4).toBeDefined();
+    expect(row4!.h * pageH).toBeGreaterThanOrEqual(14);
+
+    // Symmetric 4-row matrix (2 rows above + 2 rows below prose baseline) does NOT bridge prose through matrix gap
+    const symBands = mergeVisualSelectionRects(
+      [
+        { left: 60, top: 300, width: 200, height: 18 }, // left prose: 五、... A =
+        { left: 290, top: 266, width: 80, height: 16 }, // row 1
+        { left: 290, top: 286, width: 80, height: 16 }, // row 2
+        { left: 290, top: 314, width: 80, height: 16 }, // row 3
+        { left: 290, top: 334, width: 80, height: 16 }, // row 4
+        { left: 400, top: 300, width: 110, height: 18 }, // right prose: 的完全 QR 分解.
+      ],
+      pageW,
+      pageH,
+    );
+    const symLeft = symBands.find((b) => Math.abs(b.x * pageW - 60) < 2);
+    const symRight = symBands.find((b) => Math.abs(b.x * pageW - 400) < 2);
+    expect(symLeft).toBeDefined();
+    expect(symRight).toBeDefined();
+    expect((symLeft!.x + symLeft!.w) * pageW).toBeLessThanOrEqual(280);
+  });
+
+  it('does not let tall delimiter glyphs merge into normal 18px text bands', () => {
+    const pageW = 600;
+    const pageH = 800;
+    const bands = mergeVisualSelectionRects(
+      [
+        { left: 100, top: 200, width: 120, height: 18 },
+        { left: 224, top: 173, width: 10, height: 72 },
+      ],
+      pageW,
+      pageH,
+    );
+    expect(bands).toHaveLength(2);
+    expect(bands.some((b) => Math.abs(b.h * pageH - 18) < 1)).toBe(true);
+  });
+
+  it('excludes tall brackets even on small 2-row matrix selections without chopping row 2', () => {
+    const pageW = 600;
+    const pageH = 800;
+    const bands = mergeVisualSelectionRects(
+      [
+        { left: 200, top: 200, width: 60, height: 16 }, // row 1
+        { left: 200, top: 222, width: 60, height: 16 }, // row 2
+        { left: 190, top: 194, width: 8, height: 54 }, // tall left bracket
+        { left: 262, top: 194, width: 8, height: 54 }, // tall right bracket
+      ],
+      pageW,
+      pageH,
+    );
+    const row2 = bands.find((b) => Math.abs(b.y * pageH - 222) < 1 && b.w * pageW >= 55);
+    expect(row2).toBeDefined();
+    expect(row2!.h * pageH).toBeCloseTo(16, 1);
+    expect(bands.some((b) => b.w * pageW >= 70 && b.h * pageH > 30)).toBe(false);
+  });
+
+  it('merges raised superscript (14px next to 20px body) into one band without clipping body text', () => {
+    const pageW = 1000;
+    const pageH = 1000;
+    const bands = mergeVisualSelectionRects(
+      [
+        { left: 100, top: 200, width: 60, height: 20 },
+        { left: 165, top: 193, width: 30, height: 14 },
+        { left: 205, top: 200, width: 120, height: 20 },
+      ],
+      pageW,
+      pageH,
+    );
+    expect(bands).toHaveLength(1);
+    expect(bands[0].x * pageW).toBeCloseTo(100, 3);
+    expect((bands[0].x + bands[0].w) * pageW).toBeCloseTo(325, 3);
+    expect(bands[0].y * pageH).toBeCloseTo(193, 3);
+    expect((bands[0].y + bands[0].h) * pageH).toBeCloseTo(220, 3);
+  });
+
+  it('supports highlight hit-testing and pixel erasing (trim, split, full erase, diagonal)', () => {
+    const rect = { x: 0.2, y: 0.4, w: 0.6, h: 0.05 };
+    const note = { rects: [rect] };
+
+    expect(noteHitsPoint(note, 0.5, 0.425)).toBe(true);
+    expect(noteHitsPoint(note, 0.1, 0.425)).toBe(false);
+    expect(noteHitsSegment(note, 0.1, 0.3, 0.9, 0.5, 0.01, 0.01)).toBe(true);
+    expect(noteHitsSegment(note, 0.1, 0.1, 0.9, 0.1, 0.01, 0.01)).toBe(false);
+
+    // Untouched returns null
+    expect(eraseNoteRectsByPixel([rect], 0.1, 0.1, 0.9, 0.1, 0.02, 0.02)).toBeNull();
+
+    // Trim left
+    const trimmedLeft = eraseNoteRectsByPixel([rect], 0.2, 0.425, 0.3, 0.425, 0.02, 0.02);
+    expect(trimmedLeft).toHaveLength(1);
+    expect(trimmedLeft![0].x).toBeCloseTo(0.32, 4);
+
+    // Trim right
+    const trimmedRight = eraseNoteRectsByPixel([rect], 0.7, 0.425, 0.8, 0.425, 0.02, 0.02);
+    expect(trimmedRight).toHaveLength(1);
+    expect(trimmedRight![0].x + trimmedRight![0].w).toBeCloseTo(0.68, 4);
+
+    // Split middle into 2 pieces
+    const split = eraseNoteRectsByPixel([rect], 0.5, 0.4, 0.5, 0.45, 0.03, 0.01);
+    expect(split).toHaveLength(2);
+    expect(split![0].x + split![0].w).toBeCloseTo(0.47, 4);
+    expect(split![1].x).toBeCloseTo(0.53, 4);
+
+    // Full erase returns []
+    const full = eraseNoteRectsByPixel([rect], 0.1, 0.425, 0.9, 0.425, 0.02, 0.02);
+    expect(full).toEqual([]);
+
+    // Diagonal swipe only cuts X range where brush intersects row's Y band
+    const diag = eraseNoteRectsByPixel([rect], 0.0, 0.0, 1.0, 1.0, 0.01, 0.01);
+    expect(diag).toHaveLength(2);
+    expect(diag![0].x + diag![0].w).toBeLessThan(0.42);
+    expect(diag![1].x).toBeGreaterThan(0.43);
   });
 });

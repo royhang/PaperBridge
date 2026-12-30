@@ -93,7 +93,24 @@ export function mergeVisualSelectionRects(
   }
   if (!boxes.length) return [];
 
-  boxes.sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
+  const allHeights = boxes.map((b) => b.h).sort((a, b) => a - b);
+  const baseH = allHeights[Math.floor((allHeights.length - 1) * 0.25)] ?? 16;
+  const normalBoxes: Box[] = [];
+  const tallDelimiters: Box[] = [];
+  for (const b of boxes) {
+    if (b.h > baseH * 2.2 && b.x1 - b.x0 <= b.h * 0.6) tallDelimiters.push(b);
+    else normalBoxes.push(b);
+  }
+  if (!normalBoxes.length) {
+    return tallDelimiters.map((b) => ({
+      x: b.x0 / pageW,
+      y: b.y0 / pageH,
+      w: (b.x1 - b.x0) / pageW,
+      h: (b.y1 - b.y0) / pageH,
+    }));
+  }
+
+  normalBoxes.sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
 
   interface LineGroup {
     refTop: number;
@@ -104,15 +121,23 @@ export function mergeVisualSelectionRects(
   }
 
   const lines: LineGroup[] = [];
-  for (const b of boxes) {
+  for (const b of normalBoxes) {
     let matched: LineGroup | null = null;
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i];
       if (b.cy - line.refBottom > line.refH * 1.5) break;
+      const minH = Math.min(line.refH, b.h);
+      const maxH = Math.max(line.refH, b.h);
+      if (maxH > minH * 2.2) continue;
       const overlap = Math.min(line.refBottom, b.y1) - Math.max(line.refTop, b.y0);
-      if (
-        (overlap > 0 && overlap >= Math.min(line.refH, b.h) * 0.2) ||
-        Math.abs(b.cy - line.refCy) <= Math.max(line.refH, b.h) * 0.5
+      if (maxH <= minH * 1.15) {
+        if (overlap >= minH * 0.55 || Math.abs(b.cy - line.refCy) <= minH * 0.35) {
+          matched = line;
+          break;
+        }
+      } else if (
+        (overlap > 0 && overlap >= minH * 0.2) ||
+        Math.abs(b.cy - line.refCy) <= maxH * 0.5
       ) {
         matched = line;
         break;
@@ -175,11 +200,40 @@ export function mergeVisualSelectionRects(
   }
   const preserveGutter = gutterLines >= 2;
 
+  const hasInlineStackInGap = (rowIdx: number, leftBand: Band, rightBand: Band): boolean => {
+    const gapL = leftBand.x1;
+    const gapR = rightBand.x0;
+    const gapW = gapR - gapL;
+    if (gapW <= 4) return false;
+    const rowTop = Math.min(leftBand.y0, rightBand.y0);
+    const rowBottom = Math.max(leftBand.y1, rightBand.y1);
+    const rowH = Math.max(1, rowBottom - rowTop);
+    const minY = rowTop - rowH * 1.8;
+    const maxY = rowBottom + rowH * 1.8;
+    for (let r = 0; r < pass1Lines.length; r++) {
+      if (r === rowIdx) continue;
+      for (const other of pass1Lines[r]) {
+        if (other.y1 < minY || other.y0 > maxY) continue;
+        // Ignore wide prose lines; only block bridging when a narrow stacked math row sits inside the gap.
+        const otherW = other.x1 - other.x0;
+        if (other.x0 >= gapL - 12 && other.x1 <= gapR + 12 && otherW <= gapW + 24) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const bands: Band[] = [];
-  for (const row of pass1Lines) {
+  for (let rowIdx = 0; rowIdx < pass1Lines.length; rowIdx++) {
+    const row = pass1Lines[rowIdx];
     let cur: Band | null = null;
     for (const b of row) {
-      if (cur && !(preserveGutter && isCenterGutterGap(cur, b))) {
+      if (
+        cur &&
+        !(preserveGutter && isCenterGutterGap(cur, b)) &&
+        !hasInlineStackInGap(rowIdx, cur, b)
+      ) {
         cur.x0 = Math.min(cur.x0, b.x0);
         cur.y0 = Math.min(cur.y0, b.y0);
         cur.x1 = Math.max(cur.x1, b.x1);
@@ -208,7 +262,7 @@ export function mergeVisualSelectionRects(
     }
   }
 
-  return bands.map((b) => ({
+  return [...bands, ...tallDelimiters].map((b) => ({
     x: b.x0 / pageW,
     y: b.y0 / pageH,
     w: (b.x1 - b.x0) / pageW,
@@ -277,4 +331,117 @@ export function resolveSelectionTarget(
     multiPage: byTarget.size > 1,
     bounds,
   };
+}
+
+/** Hit-test a normalized point against a highlight note's bounding rectangles. */
+export function noteHitsPoint(
+  note: Pick<NoteRecord, 'rects'>,
+  nx: number,
+  ny: number,
+  padX = 0.004,
+  padY = 0.004,
+): boolean {
+  for (const r of note.rects) {
+    if (nx >= r.x - padX && nx <= r.x + r.w + padX && ny >= r.y - padY && ny <= r.y + r.h + padY) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Compute the segment parameter interval [t0, t1] where segment A->B lies inside an AABB, or null if disjoint. */
+function clipSegmentToAABB(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): [number, number] | null {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const checks: [number, number][] = [
+    [-dx, ax - minX],
+    [dx, maxX - ax],
+    [-dy, ay - minY],
+    [dy, maxY - ay],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return null;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1 ? [t0, t1] : null;
+}
+
+/** Hit-test an eraser segment (normalized 0..1) expanded by (rx, ry) against a highlight note's rects. */
+export function noteHitsSegment(
+  note: Pick<NoteRecord, 'rects'>,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  rx: number,
+  ry: number,
+): boolean {
+  for (const r of note.rects) {
+    if (clipSegmentToAABB(ax, ay, bx, by, r.x - rx, r.y - ry, r.x + r.w + rx, r.y + r.h + ry)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pixel-erase highlight rects along an eraser drag segment (ax, ay) -> (bx, by) with
+ * normalized radii (rx, ry). Returns `null` when untouched, otherwise the updated rect list
+ * (`[]` if fully erased).
+ */
+export function eraseNoteRectsByPixel(
+  rects: ReadonlyArray<NRect>,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  rx: number,
+  ry: number,
+): NRect[] | null {
+  const minPieceW = 0.004;
+  let changed = false;
+  const out: NRect[] = [];
+
+  for (const r of rects) {
+    const clip = clipSegmentToAABB(ax, ay, bx, by, r.x - rx, r.y - ry, r.x + r.w + rx, r.y + r.h + ry);
+    if (!clip) {
+      out.push(r);
+      continue;
+    }
+    changed = true;
+    const [t0, t1] = clip;
+    const x0 = ax + (bx - ax) * t0;
+    const x1 = ax + (bx - ax) * t1;
+    const cutL = Math.max(r.x, Math.min(x0, x1) - rx);
+    const cutR = Math.min(r.x + r.w, Math.max(x0, x1) + rx);
+    if (cutL - r.x >= minPieceW) {
+      out.push({ x: r.x, y: r.y, w: cutL - r.x, h: r.h });
+    }
+    if (r.x + r.w - cutR >= minPieceW) {
+      out.push({ x: cutR, y: r.y, w: r.x + r.w - cutR, h: r.h });
+    }
+  }
+
+  return changed ? out : null;
 }

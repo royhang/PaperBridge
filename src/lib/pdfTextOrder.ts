@@ -27,6 +27,204 @@ function centerY(item: PdfTextSpanBox): number {
   return item.topPct + item.heightPct / 2;
 }
 
+function canJoinLine(line: LineBucket, it: PdfTextSpanBox, cy: number, bottom: number): boolean {
+  const minH = Math.min(line.refH, it.heightPct);
+  const maxH = Math.max(line.refH, it.heightPct);
+  if (maxH > minH * 2.2) return false;
+  const overlap = Math.min(line.refBottom, bottom) - Math.max(line.refTop, it.topPct);
+  if (maxH <= minH * 1.15) {
+    return overlap >= minH * 0.55 || Math.abs(cy - line.refCy) <= minH * 0.35;
+  }
+  return (overlap > 0 && overlap >= minH * 0.2) || Math.abs(cy - line.refCy) <= maxH * 0.5;
+}
+
+function lineBounds(items: ReadonlyArray<PdfTextSpanBox>): { left: number; right: number; top: number; bottom: number } {
+  let left = Infinity;
+  let right = -Infinity;
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const it of items) {
+    if (it.leftPct < left) left = it.leftPct;
+    if (it.rightPct > right) right = it.rightPct;
+    if (it.topPct < top) top = it.topPct;
+    const b = it.topPct + it.heightPct;
+    if (b > bottom) bottom = b;
+  }
+  return { left, right, top, bottom };
+}
+
+/**
+ * Fold narrow stacked math rows (e.g. inline matrices or multi-line fractions) into the
+ * host sentence line so dragging left-to-right across the sentence includes all rows cleanly.
+ * Uses strict index tracking so every span index is emitted at most/exactly once.
+ */
+function foldInlineStacks(lines: LineBucket[]): LineBucket[] {
+  const heights: number[] = [];
+  for (const l of lines) for (const it of l.items) heights.push(it.heightPct);
+  heights.sort((a, b) => a - b);
+  const medianH = heights.length ? heights[Math.floor(heights.length / 2)] : 2;
+
+  const isTallDelimiterLine = (l: LineBucket) =>
+    l.items.length > 0 && l.items.every((it) => it.heightPct > medianH * 2.0);
+  const isNormalRow = (l: LineBucket) => !isTallDelimiterLine(l);
+
+  const bounds = lines.map((l) => lineBounds(l.items));
+  const emitted: Array<LineBucket | null> = lines.map((l) => ({ ...l, items: [...l.items] }));
+  const consumed = new Array<boolean>(lines.length).fill(false);
+  const folded = new Array<boolean>(lines.length).fill(false);
+
+  const isNarrow = (idx: number) => {
+    const b = bounds[idx];
+    return b.right - b.left <= 45;
+  };
+
+  for (let hIdx = 0; hIdx < lines.length; hIdx++) {
+    if (consumed[hIdx] || folded[hIdx]) continue;
+    const host = lines[hIdx];
+    if (isTallDelimiterLine(host)) continue;
+
+    const aboveIndices: number[] = [];
+    const belowIndices: number[] = [];
+    const delimIndices: number[] = [];
+    let stackL = Infinity;
+    let stackR = -Infinity;
+    let stackTop = bounds[hIdx].top;
+    let stackBottom = bounds[hIdx].bottom;
+    const maxGap = Math.max(2.5, host.refH * 1.8);
+
+    // Gather contiguous narrow stack rows immediately above host line.
+    let refTop = bounds[hIdx].top;
+    for (let i = hIdx - 1; i >= 0; i--) {
+      if (consumed[i] || folded[i]) break;
+      if (isTallDelimiterLine(lines[i])) continue;
+      if (!isNarrow(i)) break;
+      const b = bounds[i];
+      if (refTop - b.bottom > maxGap) break;
+      if (aboveIndices.length > 0 && (b.right < stackL - 1.5 || b.left > stackR + 1.5)) break;
+      aboveIndices.unshift(i);
+      stackL = Math.min(stackL, b.left);
+      stackR = Math.max(stackR, b.right);
+      stackTop = Math.min(stackTop, b.top);
+      refTop = b.top;
+    }
+
+    // Gather contiguous narrow stack rows immediately below host line.
+    let refBottom = bounds[hIdx].bottom;
+    for (let i = hIdx + 1; i < lines.length; i++) {
+      if (consumed[i] || folded[i]) break;
+      if (isTallDelimiterLine(lines[i])) continue;
+      if (!isNarrow(i)) break;
+      const b = bounds[i];
+      if (b.top - refBottom > maxGap) break;
+      if ((aboveIndices.length > 0 || belowIndices.length > 0) && (b.right < stackL - 1.5 || b.left > stackR + 1.5)) break;
+      belowIndices.push(i);
+      stackL = Math.min(stackL, b.left);
+      stackR = Math.max(stackR, b.right);
+      stackBottom = Math.max(stackBottom, b.bottom);
+      refBottom = b.bottom;
+    }
+
+    if (aboveIndices.length === 0 && belowIndices.length === 0) continue;
+    if (!(stackL < stackR)) continue;
+
+    // Absorb any unconsumed tall delimiter lines vertically overlapping and adjacent to the stack.
+    for (let i = 0; i < lines.length; i++) {
+      if (consumed[i] || folded[i] || i === hIdx) continue;
+      if (!isTallDelimiterLine(lines[i])) continue;
+      const b = bounds[i];
+      const vOverlap = Math.min(b.bottom, stackBottom + 1.5) - Math.max(b.top, stackTop - 1.5);
+      if (vOverlap <= 0) continue;
+      if (b.right >= stackL - 3 && b.left <= stackR + 3) {
+        delimIndices.push(i);
+        stackL = Math.min(stackL, b.left);
+        stackR = Math.max(stackR, b.right);
+      }
+    }
+
+    const leftPart: PdfTextSpanBox[] = [];
+    const midPart: PdfTextSpanBox[] = [];
+    const rightPart: PdfTextSpanBox[] = [];
+    let clean = true;
+    for (const it of host.items) {
+      if (it.rightPct <= stackL + 1.2) leftPart.push(it);
+      else if (it.leftPct >= stackL - 1.2 && it.rightPct <= stackR + 1.2) midPart.push(it);
+      else if (it.leftPct >= stackR - 1.2) rightPart.push(it);
+      else {
+        clean = false;
+        break;
+      }
+    }
+    if (!clean || leftPart.length === 0) continue;
+
+    // Require a genuine stacked math structure (prevents folding ordinary prose / hanging list markers):
+    // either straddling vertically (above & below host) with a real prefix when trailing, or >= 2 rows in an empty host gap.
+    const stackW = stackR - stackL;
+    const leftStart = Math.min(...leftPart.map((it) => it.leftPct));
+    const leftEnd = Math.max(...leftPart.map((it) => it.rightPct));
+    const leftW = leftEnd - leftStart;
+    const rightStart = rightPart.length ? Math.min(...rightPart.map((it) => it.leftPct)) : Infinity;
+    const leftGap = stackL - leftEnd;
+    const hasCloseLeft = leftGap <= (delimIndices.length > 0 ? 10 : 8);
+    const hasCloseRight = rightPart.length > 0 && rightStart - stackR <= 8;
+    const hasPrefix = hasCloseLeft && (delimIndices.length > 0 ? leftW >= 3 : leftW >= Math.max(16, stackW * 1.1));
+    const hasTrailingShape = rightPart.length === 0 && stackW <= 32;
+    const hasDelimitedFarRight = delimIndices.length > 0 && stackW <= 32;
+    const straddlesHost =
+      aboveIndices.length > 0 &&
+      belowIndices.length > 0 &&
+      hasPrefix &&
+      (hasCloseRight || hasTrailingShape || hasDelimitedFarRight);
+    const isEmptyGapStack =
+      hasCloseRight &&
+      midPart.length === 0 &&
+      aboveIndices.length + belowIndices.length >= 2 &&
+      hasPrefix;
+    if (!straddlesHost && !isEmptyGapStack) continue;
+
+    const foldedAbove: PdfTextSpanBox[] = [];
+    for (const idx of aboveIndices) {
+      if (!isNormalRow(lines[idx])) continue;
+      consumed[idx] = true;
+      emitted[idx] = null;
+      foldedAbove.push(...lines[idx].items);
+    }
+    const foldedBelow: PdfTextSpanBox[] = [];
+    for (const idx of belowIndices) {
+      if (!isNormalRow(lines[idx])) continue;
+      consumed[idx] = true;
+      emitted[idx] = null;
+      foldedBelow.push(...lines[idx].items);
+    }
+    const leftDelims: PdfTextSpanBox[] = [];
+    const rightDelims: PdfTextSpanBox[] = [];
+    const stackMidX = (stackL + stackR) / 2;
+    for (const idx of delimIndices) {
+      consumed[idx] = true;
+      emitted[idx] = null;
+      for (const it of lines[idx].items) {
+        if ((it.leftPct + it.rightPct) / 2 <= stackMidX) leftDelims.push(it);
+        else rightDelims.push(it);
+      }
+    }
+
+    folded[hIdx] = true;
+    emitted[hIdx] = {
+      ...host,
+      items: [
+        ...leftPart,
+        ...leftDelims,
+        ...foldedAbove,
+        ...midPart,
+        ...foldedBelow,
+        ...rightDelims,
+        ...rightPart,
+      ],
+    };
+  }
+
+  return emitted.filter((l): l is LineBucket => l !== null);
+}
+
 function orderColumnLines(colItems: ReadonlyArray<PdfTextSpanBox>): number[][] {
   if (colItems.length === 0) return [];
   if (colItems.length === 1) return [[colItems[0].index]];
@@ -41,11 +239,7 @@ function orderColumnLines(colItems: ReadonlyArray<PdfTextSpanBox>): number[][] {
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i];
       if (cy - line.refBottom > line.refH * 1.5) break;
-      const overlap = Math.min(line.refBottom, bottom) - Math.max(line.refTop, it.topPct);
-      if (
-        (overlap > 0 && overlap >= Math.min(line.refH, it.heightPct) * 0.2) ||
-        Math.abs(cy - line.refCy) <= Math.max(line.refH, it.heightPct) * 0.5
-      ) {
+      if (canJoinLine(line, it, cy, bottom)) {
         matched = line;
         break;
       }
@@ -65,53 +259,53 @@ function orderColumnLines(colItems: ReadonlyArray<PdfTextSpanBox>): number[][] {
   }
 
   lines.sort((a, b) => a.refCy - b.refCy);
-  return lines.map((line) => {
+  for (const line of lines) {
     line.items.sort((a, b) => a.leftPct - b.leftPct || a.topPct - b.topPct || a.index - b.index);
-    return line.items.map((it) => it.index);
-  });
+  }
+  return foldInlineStacks(lines).map((line) => line.items.map((it) => it.index));
 }
 
-function orderSection(sectionItems: ReadonlyArray<PdfTextSpanBox>): number[][] {
-  if (sectionItems.length === 0) return [];
+function splitTwoColumnSection(sectionItems: ReadonlyArray<PdfTextSpanBox>): { left: PdfTextSpanBox[]; right: PdfTextSpanBox[] } | null {
+  if (sectionItems.length === 0) return null;
   const leftHalf: PdfTextSpanBox[] = [];
   const rightHalf: PdfTextSpanBox[] = [];
-  let hasMiddle = false;
 
   for (const it of sectionItems) {
     if (it.rightPct <= 51.5) leftHalf.push(it);
     else if (it.leftPct >= 48.5) rightHalf.push(it);
-    else {
-      hasMiddle = true;
-      break;
-    }
+    else return null;
   }
 
-  if (!hasMiddle && leftHalf.length >= 6 && rightHalf.length >= 6) {
-    let lMin = Infinity;
-    let lMax = -Infinity;
-    for (const it of leftHalf) {
-      if (it.topPct < lMin) lMin = it.topPct;
-      const b = it.topPct + it.heightPct;
-      if (b > lMax) lMax = b;
-    }
-    let rMin = Infinity;
-    let rMax = -Infinity;
-    for (const it of rightHalf) {
-      if (it.topPct < rMin) rMin = it.topPct;
-      const b = it.topPct + it.heightPct;
-      if (b > rMax) rMax = b;
-    }
-    const overlap = Math.max(0, Math.min(lMax, rMax) - Math.max(lMin, rMin));
-    const maxSpan = Math.max(lMax - lMin, rMax - rMin);
-    if (maxSpan > 0 && overlap >= 0.35 * maxSpan) {
-      const leftLines = orderColumnLines(leftHalf);
-      const rightLines = orderColumnLines(rightHalf);
-      if (leftLines.length >= 3 && rightLines.length >= 3) {
-        return [...leftLines, ...rightLines];
-      }
-    }
+  if (leftHalf.length < 6 || rightHalf.length < 6) return null;
+  let lMin = Infinity;
+  let lMax = -Infinity;
+  for (const it of leftHalf) {
+    if (it.topPct < lMin) lMin = it.topPct;
+    const b = it.topPct + it.heightPct;
+    if (b > lMax) lMax = b;
   }
+  let rMin = Infinity;
+  let rMax = -Infinity;
+  for (const it of rightHalf) {
+    if (it.topPct < rMin) rMin = it.topPct;
+    const b = it.topPct + it.heightPct;
+    if (b > rMax) rMax = b;
+  }
+  const overlap = Math.max(0, Math.min(lMax, rMax) - Math.max(lMin, rMin));
+  const maxSpan = Math.max(lMax - lMin, rMax - rMin);
+  if (!(maxSpan > 0 && overlap >= 0.35 * maxSpan)) return null;
+  const leftLines = orderColumnLines(leftHalf);
+  const rightLines = orderColumnLines(rightHalf);
+  if (leftLines.length < 3 || rightLines.length < 3) return null;
+  return { left: leftHalf, right: rightHalf };
+}
 
+function orderSection(sectionItems: ReadonlyArray<PdfTextSpanBox>): number[][] {
+  if (sectionItems.length === 0) return [];
+  const twoCol = splitTwoColumnSection(sectionItems);
+  if (twoCol) {
+    return [...orderColumnLines(twoCol.left), ...orderColumnLines(twoCol.right)];
+  }
   return orderColumnLines(sectionItems);
 }
 
@@ -186,12 +380,17 @@ export function orderPdfTextSpans(items: ReadonlyArray<PdfTextSpanBox>): number[
       if (!assigned) sections[barrierRanges.length].push(it);
     }
 
-    for (let i = 0; i < barrierRanges.length; i++) {
-      if (sections[i].length) out.push(...orderSection(sections[i]));
-      if (barrierRanges[i].items.length) out.push(...orderColumnLines(barrierRanges[i].items));
-    }
-    if (sections[barrierRanges.length].length) {
-      out.push(...orderSection(sections[barrierRanges.length]));
+    const hasTwoCol = sections.some((sec) => splitTwoColumnSection(sec) !== null);
+    if (!hasTwoCol) {
+      out.push(...orderColumnLines(body));
+    } else {
+      for (let i = 0; i < barrierRanges.length; i++) {
+        if (sections[i].length) out.push(...orderSection(sections[i]));
+        if (barrierRanges[i].items.length) out.push(...orderColumnLines(barrierRanges[i].items));
+      }
+      if (sections[barrierRanges.length].length) {
+        out.push(...orderSection(sections[barrierRanges.length]));
+      }
     }
   }
 

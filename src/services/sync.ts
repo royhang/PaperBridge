@@ -1,4 +1,5 @@
 import { db, type ChatRecord, type Collection, type DocRecord, type GlossaryEntry, type InkStroke, type NoteRecord, type TranslationRecord } from '../db/db';
+import { flushAnnotationQueue, resetAnnotationWorkspace } from '../lib/annotationUndo';
 import { desktop } from '../lib/desktop';
 import { hasWebCryptoSubtle, sha256HexAsync } from '../lib/sha256';
 import { resetSubSessionStoreEpoch } from '../lib/subSessionStore';
@@ -233,6 +234,17 @@ export async function clearLocalWorkspace(): Promise<void> {
   lib.clearFilters();
   lib.setQuery('');
 
+  // Drain any in-flight annotation write after cancelling sync timers, then bump epoch & clear any
+  // debounce/rerun flags that a draining write's Dexie hook could have scheduled.
+  await resetAnnotationWorkspace();
+  syncSessionEpoch++;
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+  rerunQueued = false;
+  rerunFull = false;
+
   await withHooksSuppressed(async () => {
     await db.transaction(
       'rw',
@@ -405,6 +417,7 @@ export async function loginAccount(
 }
 
 export async function flushPendingSync(opts?: { timeoutMs?: number }): Promise<PendingSyncSummary> {
+  await awaitPendingLocalWrites();
   const timeoutMs = Math.max(1000, opts?.timeoutMs ?? 15_000);
   const deadline = Date.now() + timeoutMs;
   const withDeadline = async <T>(p: Promise<T>): Promise<T | null> => {
@@ -429,6 +442,7 @@ export async function flushPendingSync(opts?: { timeoutMs?: number }): Promise<P
 export async function logoutAccount(opts?: { force?: boolean; flushTimeoutMs?: number }) {
   const { serverUrl, token } = useSync.getState();
   if (!opts?.force && serverUrl && token) {
+    await awaitPendingLocalWrites();
     let summary = await getPendingSyncSummary();
     if (summary.hasUnsynced) {
       try {
@@ -1033,37 +1047,45 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
       // Discard response if the user logged out or switched accounts while this request was in flight
       if (epoch !== syncSessionEpoch) return false;
 
-      const postSyncBeforeClear = useSync.getState();
-      const stillDirty = postSyncBeforeClear.dirty;
-      const stillDel = postSyncBeforeClear.dirtyTombstones;
-
       // Apply merged records back into local IndexedDB BEFORE clearing dirty flags / advancing revision,
       // so any local transaction failure leaves dirty/delete intent intact and retries cleanly.
       const remote = res.state;
       let appliedRemoteSettings: { settings: Partial<SyncedSettings>; updatedAt: number } | null = null;
+      let deferredInFlightConflict = false;
       if (res.mode !== 'unchanged' && remote) {
         const del = { ...emptyTombstones(), ...(remote.deleted ?? {}) };
-        const keepRemote = <T>(list: T[], table: SyncTable, keyOf: (x: T) => string) =>
+        const filterRemoteList = <T>(
+          list: T[],
+          table: SyncTable,
+          keyOf: (x: T) => string,
+          liveDirty: DirtyMap,
+          liveDel: TombstoneMap,
+          onInFlightSkip?: () => void,
+        ) =>
           list.filter((item) => {
             const k = keyOf(item);
-            // Protect items edited while this merge was in flight (seq newer than what we sent)
-            const curSeq = stillDirty[table]?.[k] ?? 0;
+            // Protect items edited while this merge was in flight (seq newer than what we sent, or active tx)
+            const curSeq = liveDirty[table]?.[k] ?? 0;
             const sentSeq = dirtySnap[table]?.[k] ?? 0;
             if (curSeq > sentSeq) return false;
             if (table !== 'translations') {
-              const curDel = stillDel[table]?.[k] ?? 0;
+              const curDel = liveDel[table]?.[k] ?? 0;
               const sentDel = delSnap[table]?.[k] ?? 0;
               if (curDel > sentDel) return false;
             }
+            if (hasInFlight(inFlightTxDirty, table, k) || (table !== 'translations' && hasInFlight(inFlightTxDeletes, table, k))) {
+              onInFlightSkip?.();
+              return false;
+            }
             return true;
           });
-        const rDocs = keepRemote(Object.values(remote.docs ?? {}), 'docs', (d) => d.id);
-        const rCols = keepRemote(Object.values(remote.collections ?? {}), 'collections', (c) => c.id);
-        const rNotes = keepRemote(Object.values(remote.notes ?? {}), 'notes', (n) => n.id);
-        const rInks = keepRemote(Object.values(remote.inks ?? {}), 'inks', (s) => s.id);
-        const rGlos = keepRemote(Object.values(remote.glossary ?? {}), 'glossary', (g) => g.id);
-        const rChats = keepRemote(Object.values(remote.chats ?? {}), 'chats', (c) => c.id);
-        const rTrans = keepRemote(Object.values(remote.translations ?? {}), 'translations', (t) => t.key);
+        const rawDocs = Object.values(remote.docs ?? {});
+        const rawCols = Object.values(remote.collections ?? {});
+        const rawNotes = Object.values(remote.notes ?? {});
+        const rawInks = Object.values(remote.inks ?? {});
+        const rawGlos = Object.values(remote.glossary ?? {});
+        const rawChats = Object.values(remote.chats ?? {});
+        const rawTrans = Object.values(remote.translations ?? {});
         const hasDeletes =
           Object.keys(del.docs).length > 0 ||
           Object.keys(del.collections).length > 0 ||
@@ -1071,30 +1093,61 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
           Object.keys(del.inks).length > 0 ||
           Object.keys(del.glossary).length > 0 ||
           Object.keys(del.chats).length > 0;
-        const hasPuts = rDocs.length + rCols.length + rNotes.length + rInks.length + rGlos.length + rChats.length + rTrans.length > 0;
+        const hasPuts =
+          rawDocs.length + rawCols.length + rawNotes.length + rawInks.length + rawGlos.length + rawChats.length + rawTrans.length > 0;
 
         if (hasDeletes || hasPuts) {
-          // A delta also returns what this device has just uploaded; only translations that differ are new here
-          const known = await db.translations.bulkGet(rTrans.map((t) => t.key));
-          const hasNewTranslations = rTrans.some((t, i) => t.result !== known[i]?.result || !!t.manual !== !!known[i]?.manual);
-          await withHooksSuppressed(async () => {
-            await db.transaction('rw', [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.subSessions, db.translations], async () => {
+          let hasNewTranslations = false;
+          await db.transaction(
+            'rw',
+            [db.docs, db.blobs, db.collections, db.notes, db.inks, db.glossary, db.chats, db.subSessions, db.translations],
+            async (tx) => {
+              // Suppress hooks ONLY for this merge transaction so concurrent local transactions never lose hooks.
+              suppressedTxs.add(tx);
+              const liveState = useSync.getState();
+              const liveDirty = liveState.dirty;
+              const liveDel = liveState.dirtyTombstones;
+              const onSkip = () => {
+                deferredInFlightConflict = true;
+              };
+              const canApplyDel = (t: TombstoneTable, id: string) => {
+                if ((liveDirty[t]?.[id] ?? 0) > (dirtySnap[t]?.[id] ?? 0)) return false;
+                if (hasInFlight(inFlightTxDirty, t, id)) {
+                  deferredInFlightConflict = true;
+                  return false;
+                }
+                return true;
+              };
+
               for (const id of Object.keys(del.docs ?? {})) {
-                if (!remote.docs?.[id] && (stillDirty.docs?.[id] ?? 0) <= (dirtySnap.docs?.[id] ?? 0)) {
+                if (!remote.docs?.[id] && canApplyDel('docs', id)) {
                   await db.docs.delete(id);
                   await db.blobs.delete(id);
                   await db.subSessions.where('docId').equals(id).delete();
                 }
               }
-              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && (stillDirty.collections?.[id] ?? 0) <= (dirtySnap.collections?.[id] ?? 0)) await db.collections.delete(id);
-              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && (stillDirty.notes?.[id] ?? 0) <= (dirtySnap.notes?.[id] ?? 0)) await db.notes.delete(id);
-              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && (stillDirty.inks?.[id] ?? 0) <= (dirtySnap.inks?.[id] ?? 0)) await db.inks.delete(id);
-              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && (stillDirty.glossary?.[id] ?? 0) <= (dirtySnap.glossary?.[id] ?? 0)) await db.glossary.delete(id);
+              for (const id of Object.keys(del.collections ?? {})) if (!remote.collections?.[id] && canApplyDel('collections', id)) await db.collections.delete(id);
+              for (const id of Object.keys(del.notes ?? {})) if (!remote.notes?.[id] && canApplyDel('notes', id)) await db.notes.delete(id);
+              for (const id of Object.keys(del.inks ?? {})) if (!remote.inks?.[id] && canApplyDel('inks', id)) await db.inks.delete(id);
+              for (const id of Object.keys(del.glossary ?? {})) if (!remote.glossary?.[id] && canApplyDel('glossary', id)) await db.glossary.delete(id);
               for (const id of Object.keys(del.chats ?? {})) {
-                if (!remote.chats?.[id] && (stillDirty.chats?.[id] ?? 0) <= (dirtySnap.chats?.[id] ?? 0)) {
+                if (!remote.chats?.[id] && canApplyDel('chats', id)) {
                   await db.chats.delete(id);
                   await db.subSessions.where('chatId').equals(id).delete();
                 }
+              }
+
+              const rDocs = filterRemoteList(rawDocs, 'docs', (d) => d.id, liveDirty, liveDel, onSkip);
+              const rCols = filterRemoteList(rawCols, 'collections', (c) => c.id, liveDirty, liveDel, onSkip);
+              const rNotes = filterRemoteList(rawNotes, 'notes', (n) => n.id, liveDirty, liveDel, onSkip);
+              const rInks = filterRemoteList(rawInks, 'inks', (s) => s.id, liveDirty, liveDel, onSkip);
+              const rGlos = filterRemoteList(rawGlos, 'glossary', (g) => g.id, liveDirty, liveDel, onSkip);
+              const rChats = filterRemoteList(rawChats, 'chats', (c) => c.id, liveDirty, liveDel, onSkip);
+              const rTrans = filterRemoteList(rawTrans, 'translations', (t) => t.key, liveDirty, liveDel, onSkip);
+
+              if (rTrans.length) {
+                const known = await db.translations.bulkGet(rTrans.map((t) => t.key));
+                hasNewTranslations = rTrans.some((t, i) => t.result !== known[i]?.result || !!t.manual !== !!known[i]?.manual);
               }
 
               if (rDocs.length) await db.docs.bulkPut(rDocs);
@@ -1104,8 +1157,8 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
               if (rGlos.length) await db.glossary.bulkPut(rGlos);
               if (rChats.length) await db.chats.bulkPut(rChats);
               if (rTrans.length) await db.translations.bulkPut(rTrans);
-            });
-          });
+            },
+          );
           if (epoch !== syncSessionEpoch) return false;
           if (hasNewTranslations) useReader.getState().bumpCacheVersion();
         }
@@ -1142,13 +1195,13 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
         }
       }
 
-      // Only rerun immediately for syncable metadata changes (NEVER for pendingUploads or unsendable settings)
-      if (countSyncableDirtyMeta() > 0) {
+      // Only rerun immediately for syncable metadata changes or deferred in-flight merge conflicts
+      if (countSyncableDirtyMeta() > 0 || deferredInFlightConflict) {
         rerunQueued = true;
       }
 
       const nextTombstones =
-        res.mode === 'full' && remote?.deleted
+        res.mode === 'full' && remote?.deleted && !deferredInFlightConflict
           ? { ...emptyTombstones(), ...remote.deleted }
           : useSync.getState().tombstones;
 
@@ -1157,7 +1210,8 @@ export async function syncNow(opts?: { full?: boolean }): Promise<boolean> {
         progress: '',
         lastError: '',
         lastSyncAt: Date.now(),
-        lastRevision: res.revision,
+        // Keep lastRevision if any remote record was deferred due to an active local tx (so abort retries cleanly).
+        lastRevision: deferredInFlightConflict ? sync.lastRevision : res.revision,
         tombstones: nextTombstones,
       });
 
@@ -1220,6 +1274,49 @@ function queueUpload(docId: string) {
   });
 }
 
+const inFlightTxDeletes = new Map<TombstoneTable, Map<string, number>>();
+const inFlightTxDirty = new Map<SyncTable, Map<string, number>>();
+const suppressedTxs = new WeakSet<object>();
+const trackedTxs = new WeakSet<object>();
+const activeLocalTxPromises = new Set<Promise<void>>();
+
+function trackTx(tx: { on?: (ev: string, fn: () => void) => void }) {
+  if (typeof tx.on !== 'function' || trackedTxs.has(tx)) return;
+  trackedTxs.add(tx);
+  const p = new Promise<void>((resolve) => {
+    const done = () => {
+      activeLocalTxPromises.delete(p);
+      resolve();
+    };
+    tx.on!('complete', done);
+    tx.on!('abort', done);
+  });
+  activeLocalTxPromises.add(p);
+}
+
+async function awaitPendingLocalWrites(): Promise<void> {
+  await flushAnnotationQueue();
+  while (activeLocalTxPromises.size > 0) {
+    await Promise.all([...activeLocalTxPromises]);
+  }
+}
+
+function bumpInFlight<T extends string>(map: Map<T, Map<string, number>>, table: T, id: string, delta: number) {
+  let inner = map.get(table);
+  if (!inner) {
+    if (delta <= 0) return;
+    inner = new Map();
+    map.set(table, inner);
+  }
+  const next = (inner.get(id) ?? 0) + delta;
+  if (next <= 0) inner.delete(id);
+  else inner.set(id, next);
+}
+
+function hasInFlight<T extends string>(map: Map<T, Map<string, number>>, table: T, id: string): boolean {
+  return (map.get(table)?.get(id) ?? 0) > 0;
+}
+
 /** Attach Dexie & settings hooks once at app startup so local changes & deletions auto-sync incrementally. */
 export function initAutoSync() {
   if (autoInit) return;
@@ -1237,45 +1334,106 @@ export function initAutoSync() {
   }
 
   const tables: TombstoneTable[] = ['docs', 'collections', 'notes', 'inks', 'glossary', 'chats'];
+  const pendingTxDeletes = new WeakMap<object, Array<[TombstoneTable, string, number]>>();
+  const pendingTxDirty = new WeakMap<object, Array<[SyncTable, string]>>();
+  const recordDirtyTx = (table: SyncTable, id: string, transaction: { on?: (ev: string, fn: () => void) => void } | undefined, delayMs: number) => {
+    if (!id) return;
+    if (transaction && typeof transaction.on === 'function') {
+      trackTx(transaction);
+      bumpInFlight(inFlightTxDirty, table, id, 1);
+      let batch = pendingTxDirty.get(transaction);
+      if (!batch) {
+        batch = [];
+        pendingTxDirty.set(transaction, batch);
+        transaction.on('complete', () => {
+          pendingTxDirty.delete(transaction);
+          const st = useSync.getState();
+          if (typeof st.markDirtyBatch === 'function') {
+            st.markDirtyBatch(batch!);
+          } else {
+            for (const [t, key] of batch!) st.markDirty(t, key);
+          }
+          for (const [t, key] of batch!) bumpInFlight(inFlightTxDirty, t, key, -1);
+          scheduleAutoSync(delayMs);
+        });
+        transaction.on('abort', () => {
+          pendingTxDirty.delete(transaction);
+          for (const [t, key] of batch!) bumpInFlight(inFlightTxDirty, t, key, -1);
+        });
+      }
+      batch.push([table, id]);
+    } else {
+      useSync.getState().markDirty(table, id);
+      scheduleAutoSync(delayMs);
+    }
+  };
   for (const name of tables) {
     const tbl = db[name];
-    tbl.hook('deleting', (primKey) => {
-      if (isHooksSuppressed()) return;
-      useSync.getState().recordDelete(name, String(primKey));
-      scheduleAutoSync(1800);
+    tbl.hook('deleting', (primKey, obj, transaction) => {
+      if (isHooksSuppressed() || (transaction && suppressedTxs.has(transaction))) return;
+      const id = String(primKey);
+      const recTs =
+        (obj as { updatedAt?: number; createdAt?: number } | undefined)?.updatedAt ??
+        (obj as { createdAt?: number } | undefined)?.createdAt ??
+        0;
+      const delAt = Math.max(Date.now(), recTs + 1);
+      if (transaction && typeof transaction.on === 'function') {
+        trackTx(transaction);
+        bumpInFlight(inFlightTxDeletes, name, id, 1);
+        let batch = pendingTxDeletes.get(transaction);
+        if (!batch) {
+          batch = [];
+          pendingTxDeletes.set(transaction, batch);
+          transaction.on('complete', () => {
+            pendingTxDeletes.delete(transaction);
+            const st = useSync.getState();
+            if (typeof st.recordDeletes === 'function') {
+              st.recordDeletes(batch!);
+            } else {
+              for (const [t, key, ts] of batch!) st.recordDelete(t, key, ts);
+            }
+            for (const [t, key] of batch!) bumpInFlight(inFlightTxDeletes, t, key, -1);
+            scheduleAutoSync(1800);
+          });
+          transaction.on('abort', () => {
+            pendingTxDeletes.delete(transaction);
+            for (const [t, key] of batch!) bumpInFlight(inFlightTxDeletes, t, key, -1);
+          });
+        }
+        batch.push([name, id, delAt]);
+      } else {
+        useSync.getState().recordDelete(name, id, delAt);
+        scheduleAutoSync(1800);
+      }
     });
-    tbl.hook('creating', (primKey, obj) => {
-      if (isHooksSuppressed()) return;
+    tbl.hook('creating', (primKey, obj, transaction) => {
+      if (isHooksSuppressed() || (transaction && suppressedTxs.has(transaction))) return;
       const id = String(primKey ?? (obj as { id?: string })?.id ?? '');
-      if (id) useSync.getState().markDirty(name, id);
-      scheduleAutoSync(2000);
+      recordDirtyTx(name, id, transaction, 2000);
     });
-    tbl.hook('updating', (mods, primKey) => {
-      if (isHooksSuppressed()) return;
-      useSync.getState().markDirty(name, String(primKey));
+    tbl.hook('updating', (mods, primKey, _obj, transaction) => {
+      if (isHooksSuppressed() || (transaction && suppressedTxs.has(transaction))) return;
+      recordDirtyTx(name, String(primKey), transaction, 2500);
       if (name === 'docs' && 'deletedAt' in mods) queueUpload(String(primKey));
-      scheduleAutoSync(2500);
       if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
         return { updatedAt: Date.now() };
       }
     });
   }
-  db.blobs.hook('creating', (primKey) => {
-    if (!isHooksSuppressed()) queueUpload(primKey);
+  db.blobs.hook('creating', (primKey, _obj, transaction) => {
+    if (!isHooksSuppressed() && !(transaction && suppressedTxs.has(transaction))) queueUpload(primKey);
   });
-  db.blobs.hook('updating', (_mods, primKey) => {
-    if (!isHooksSuppressed()) queueUpload(primKey);
+  db.blobs.hook('updating', (_mods, primKey, _obj, transaction) => {
+    if (!isHooksSuppressed() && !(transaction && suppressedTxs.has(transaction))) queueUpload(primKey);
   });
-  db.translations.hook('creating', (primKey, obj) => {
-    if (isHooksSuppressed()) return;
+  db.translations.hook('creating', (primKey, obj, transaction) => {
+    if (isHooksSuppressed() || (transaction && suppressedTxs.has(transaction))) return;
     const key = String(primKey ?? (obj as { key?: string })?.key ?? '');
-    if (key) useSync.getState().markDirty('translations', key);
-    scheduleAutoSync(5000);
+    recordDirtyTx('translations', key, transaction, 5000);
   });
-  db.translations.hook('updating', (mods, primKey) => {
-    if (isHooksSuppressed()) return;
-    useSync.getState().markDirty('translations', String(primKey));
-    scheduleAutoSync(5000);
+  db.translations.hook('updating', (mods, primKey, _obj, transaction) => {
+    if (isHooksSuppressed() || (transaction && suppressedTxs.has(transaction))) return;
+    recordDirtyTx('translations', String(primKey), transaction, 5000);
     if (mods && typeof mods === 'object' && !('updatedAt' in mods)) {
       return { updatedAt: Date.now() };
     }

@@ -9,6 +9,7 @@ import type { ReaderSnapshot } from './tabs';
 
 export type SideTab = 'translate' | 'parallel' | 'chat' | 'notes' | 'glossary';
 export type InkTool = 'none' | 'pen' | 'highlighter' | 'eraser';
+export type EraserMode = 'stroke' | 'pixel';
 
 export interface SelectionInfo {
   text: string;
@@ -122,6 +123,8 @@ interface ReaderStore {
   penColor: string;
   hlColor: string;
   penWidth: number;
+  eraserMode: EraserMode;
+  eraserSize: number;
   /** Palm rejection: on touch/iPadOS, only Apple Pencil (`pointerType === 'pen'`) draws while fingers scroll/pinch. */
   pencilOnly: boolean;
   /** Immersive reading mode: collapses the top tab bar to maximize reading & Apple Pencil canvas on iPadOS/laptop. */
@@ -148,6 +151,8 @@ interface ReaderStore {
   setPenColor: (c: string) => void;
   setHlColor: (c: string) => void;
   setPenWidth: (w: number) => void;
+  setEraserMode: (m: EraserMode) => void;
+  setEraserSize: (s: number) => void;
   setPencilOnly: (b: boolean) => void;
   setFocusMode: (b: boolean) => void;
   toggleFocusMode: () => void;
@@ -249,6 +254,8 @@ export const useReader = create<ReaderStore>()((set) => ({
   penColor: '#e11d48',
   hlColor: '#facc15',
   penWidth: 2.2,
+  eraserMode: 'stroke',
+  eraserSize: 16,
   // Default stylus palm rejection ON for tablets (iPad / Android tablets >= 600px short edge),
   // OFF for phones so Android/iOS phone users can annotate directly with their finger.
   pencilOnly:
@@ -292,6 +299,8 @@ export const useReader = create<ReaderStore>()((set) => ({
   setPenColor: (penColor) => set({ penColor }),
   setHlColor: (hlColor) => set({ hlColor }),
   setPenWidth: (penWidth) => set({ penWidth }),
+  setEraserMode: (eraserMode) => set({ eraserMode }),
+  setEraserSize: (eraserSize) => set({ eraserSize }),
   setPencilOnly: (pencilOnly) => set({ pencilOnly }),
   setFocusMode: (focusMode) => set({ focusMode }),
   toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),

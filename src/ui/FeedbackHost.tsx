@@ -81,9 +81,21 @@ function ToastBar() {
   const { mounted, state } = usePresence(!!now);
   if (!mounted || !last) return null;
   return (
-    <div className="toast" role="status" data-state={state}>
+    <div className="toast" role="status" data-state={state} data-has-action={last.action ? 'true' : undefined}>
       <Icon name={last.icon} />
       <span>{last.text}</span>
+      {last.action && (
+        <button
+          type="button"
+          className="toast-act"
+          onClick={() => {
+            last.action!.onClick();
+            useFeedback.setState({ toast: null });
+          }}
+        >
+          {last.action.label}
+        </button>
+      )}
     </div>
   );
 }
