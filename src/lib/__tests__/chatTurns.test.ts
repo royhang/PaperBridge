@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../providers/types';
-import { filterChatTurns, groupMessagesIntoTurns, parseQuotedUserContent, resolveStickToBottom } from '../chatTurns';
+import {
+  computeLatestTurnTop,
+  filterChatTurns,
+  groupMessagesIntoTurns,
+  isNearLatestTurnStart,
+  parseQuotedUserContent,
+  resolveStickToBottom,
+} from '../chatTurns';
 
 describe('chatTurns helpers', () => {
   it('separates leading quoted PDF excerpts from user questions', () => {
@@ -74,5 +81,30 @@ describe('chatTurns helpers', () => {
     expect(turns[0].summary).toBe('[图表提问]');
     expect(turns[0].imageCount).toBe(1);
     expect(turns[0].firstImagePage).toBe(1);
+  });
+
+  it('computes start of the latest Q&A turn and detects when away from it', () => {
+    // Short latest turn near bottom clamps to maxScroll
+    const shortTop = computeLatestTurnTop({ latestTurnOffsetTop: 1500, scrollHeight: 1700, clientHeight: 600 });
+    expect(shortTop).toBe(1100);
+    expect(isNearLatestTurnStart({ scrollTop: 1100, latestTurnTop: shortTop })).toBe(true);
+    expect(isNearLatestTurnStart({ scrollTop: 800, latestTurnTop: shortTop })).toBe(false);
+
+    // Long latest turn taller than viewport lands at the start of the turn, not the bottom
+    const longTop = computeLatestTurnTop({ latestTurnOffsetTop: 900, scrollHeight: 2800, clientHeight: 600 });
+    expect(longTop).toBe(892);
+    expect(isNearLatestTurnStart({ scrollTop: 892, latestTurnTop: longTop })).toBe(true);
+    expect(isNearLatestTurnStart({ scrollTop: 2200, latestTurnTop: longTop })).toBe(false);
+    expect(isNearLatestTurnStart({ scrollTop: 200, latestTurnTop: longTop })).toBe(false);
+
+    // Single very long turn: sitting at bottom is far from start so button can show
+    const singleTop = computeLatestTurnTop({ latestTurnOffsetTop: 12, scrollHeight: 2400, clientHeight: 600 });
+    expect(singleTop).toBe(4);
+    expect(isNearLatestTurnStart({ scrollTop: 1800, latestTurnTop: singleTop })).toBe(false);
+
+    // Non-scrollable short content
+    const tinyTop = computeLatestTurnTop({ latestTurnOffsetTop: 12, scrollHeight: 300, clientHeight: 600 });
+    expect(tinyTop).toBe(0);
+    expect(isNearLatestTurnStart({ scrollTop: 0, latestTurnTop: tinyTop })).toBe(true);
   });
 });

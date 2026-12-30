@@ -45,7 +45,14 @@ import {
 import { buildChatSystemPrompt, CHAT_MODE_TEMPERATURE } from '../../lib/chatPrompt';
 import { extractSelectionTextFromRange, formatQuotedFollowUp } from '../../lib/chatQuote';
 import { createStreamSmoother } from '../../lib/chatStream';
-import { filterChatTurns, groupMessagesIntoTurns, resolveStickToBottom, type ChatTurn } from '../../lib/chatTurns';
+import {
+  computeLatestTurnTop,
+  filterChatTurns,
+  groupMessagesIntoTurns,
+  isNearLatestTurnStart,
+  resolveStickToBottom,
+  type ChatTurn,
+} from '../../lib/chatTurns';
 import { isTouchTabletOrMobile } from '../../lib/perf';
 import { StreamChannel } from '../../lib/streamChannel';
 import { getDocumentPages } from '../../pdf/loader';
@@ -76,7 +83,21 @@ const CONTEXT_CHARS = 120_000;
 const BOTTOM_THRESHOLD_PX = 64;
 /** 中止时就拒绝，用来和自己停不下来的活赛跑 */
 const aborted = (signal: AbortSignal) => new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
-const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
+const getSectionTop = (el: HTMLElement, sec: HTMLElement) =>
+  sec.offsetParent === el
+    ? sec.offsetTop
+    : Math.max(0, sec.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop);
+
+const getLatestTurnTop = (el: HTMLElement): number => {
+  const sections = el.getElementsByClassName('chat-turn');
+  if (sections.length === 0) return Math.max(0, el.scrollHeight - el.clientHeight);
+  const lastSec = sections[sections.length - 1] as HTMLElement;
+  return computeLatestTurnTop({
+    latestTurnOffsetTop: getSectionTop(el, lastSec),
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  });
+};
 
 const EMPTY_SUB_STACK: SubSessionFrame[] = [];
 
@@ -268,7 +289,7 @@ export function ChatPanel() {
   const [navQuery, setNavQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [flashTurn, setFlashTurn] = useState<number | null>(null);
-  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [latestNavState, setLatestNavState] = useState<'at' | 'above' | 'below'>('at');
   const [activeTurn, setActiveTurn] = useState(1);
   const [chatSelState, setChatSelState] = useState<{ scope: string; text: string; turn: number; x: number; top: number; bottom: number } | null>(null);
   const [subState, setSubState] = useState<{ parentKey: string; stack: SubSessionFrame[] } | null>(null);
@@ -311,12 +332,19 @@ export function ChatPanel() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const docPagesRef = useRef<{ docId: string; pages: PageText[] } | null>(null);
   const docPagesPromiseRef = useRef<{ docId: string; promise: Promise<PageText[]> } | null>(null);
-  const stickToBottomRef = useRef(true);
-  const isAtBottomRef = useRef(true);
+  const pinModeRef = useRef<'none' | 'bottom' | 'latest-start'>('latest-start');
+  const pinnedAnchorTopRef = useRef<number | null>(null);
+  const smoothNavRef = useRef<{ targetTop: number; until: number } | null>(null);
+  const busyRef = useRef(busy);
+  const stickToBottomRef = useRef(false);
+  const latestNavRef = useRef<'at' | 'above' | 'below'>('at');
   const prevScrollTopRef = useRef(0);
   const programmaticScrollRef = useRef(false);
   const activeTurnRef = useRef(1);
   const backScrollRef = useRef<number | null>(null);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
   const scrollRafRef = useRef(0);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendRef = useRef<(text: string, forceFullText?: boolean, overrideImages?: ChatImage[]) => Promise<void>>(async () => {});
@@ -656,26 +684,55 @@ export function ChatPanel() {
     };
   }, []);
 
+  const syncLatestNavState = useCallback((el: HTMLElement) => {
+    const targetTop = getLatestTurnTop(el);
+    const next: 'at' | 'above' | 'below' = isNearLatestTurnStart({
+      scrollTop: el.scrollTop,
+      latestTurnTop: targetTop,
+    })
+      ? 'at'
+      : el.scrollTop < targetTop
+        ? 'above'
+        : 'below';
+    if (latestNavRef.current !== next) {
+      latestNavRef.current = next;
+      setLatestNavState(next);
+    }
+  }, []);
+
   const snapToLatest = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const targetTop = pinModeRef.current === 'bottom' ? maxScroll : getLatestTurnTop(el);
+    programmaticScrollRef.current = true;
+    el.scrollTop = targetTop;
+    pinnedAnchorTopRef.current = el.scrollTop;
     prevScrollTopRef.current = el.scrollTop;
+    syncLatestNavState(el);
     const latestTurn = Math.max(1, el.getElementsByClassName('chat-turn').length);
     if (activeTurnRef.current !== latestTurn) {
       activeTurnRef.current = latestTurn;
       setActiveTurn(latestTurn);
     }
+  }, [syncLatestNavState]);
+
+  const cancelAutoScroll = useCallback(() => {
+    smoothNavRef.current = null;
+    backScrollRef.current = null;
+    pinModeRef.current = 'none';
+    pinnedAnchorTopRef.current = null;
+    stickToBottomRef.current = false;
   }, []);
 
   const onListScroll = useCallback(() => {
     const elNow = listRef.current;
     if (programmaticScrollRef.current && elNow) {
       programmaticScrollRef.current = false;
-      if (stickToBottomRef.current && elNow.scrollTop >= prevScrollTopRef.current - 2) {
-        prevScrollTopRef.current = elNow.scrollTop;
-        return;
-      }
+      syncLatestNavState(elNow);
+      pinnedAnchorTopRef.current = elNow.scrollTop;
+      prevScrollTopRef.current = elNow.scrollTop;
+      return;
     }
     setChatSelState((prev) => (prev ? null : prev));
     if (scrollRafRef.current) return;
@@ -683,28 +740,53 @@ export function ChatPanel() {
       scrollRafRef.current = 0;
       const el = listRef.current;
       if (!el) return;
-      const nextStick = resolveStickToBottom({
-        nearBottom: isNearBottom(el),
-        prevStick: stickToBottomRef.current,
-        scrollTop: el.scrollTop,
-        prevScrollTop: prevScrollTopRef.current,
-      });
-      prevScrollTopRef.current = el.scrollTop;
-      stickToBottomRef.current = nextStick;
-      if (isAtBottomRef.current !== nextStick) {
-        isAtBottomRef.current = nextStick;
-        setIsAtBottom(nextStick);
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      const nearBottom = maxScroll - el.scrollTop <= BOTTOM_THRESHOLD_PX;
+      const movingDown = el.scrollTop > prevScrollTopRef.current + 0.5;
+      const smooth = smoothNavRef.current;
+      if (smooth) {
+        if (Math.abs(el.scrollTop - smooth.targetTop) <= 2 || Date.now() > smooth.until) {
+          smoothNavRef.current = null;
+          pinnedAnchorTopRef.current = el.scrollTop;
+        }
+      } else {
+        const nextStick = resolveStickToBottom({
+          nearBottom,
+          prevStick: stickToBottomRef.current,
+          scrollTop: el.scrollTop,
+          prevScrollTop: pinnedAnchorTopRef.current ?? prevScrollTopRef.current,
+        });
+        const movedFromAnchor =
+          pinnedAnchorTopRef.current === null
+            ? Math.abs(el.scrollTop - prevScrollTopRef.current) > 2
+            : Math.abs(el.scrollTop - pinnedAnchorTopRef.current) > 2;
+        if (movedFromAnchor) {
+          if (pinModeRef.current === 'latest-start') {
+            pinModeRef.current = 'none';
+            pinnedAnchorTopRef.current = null;
+          } else if (pinModeRef.current === 'bottom' && !nextStick) {
+            pinModeRef.current = 'none';
+            pinnedAnchorTopRef.current = null;
+          }
+        }
+        if (busyRef.current && movingDown && nextStick && nearBottom) {
+          pinModeRef.current = 'bottom';
+          pinnedAnchorTopRef.current = el.scrollTop;
+        }
       }
+      stickToBottomRef.current = pinModeRef.current === 'bottom';
+      prevScrollTopRef.current = el.scrollTop;
+      syncLatestNavState(el);
 
       const sections = el.getElementsByClassName('chat-turn');
       if (sections.length === 0) return;
       const probeTop = el.scrollTop + Math.min(80, el.clientHeight * 0.25);
       // 贴着底就算最后一轮，哪怕它很短、上面还露着前一轮
       let hi = sections.length - 1;
-      let lo = nextStick ? hi : 0;
+      let lo = nearBottom ? hi : 0;
       while (lo < hi) {
         const mid = (lo + hi + 1) >> 1;
-        if ((sections[mid] as HTMLElement).offsetTop <= probeTop) lo = mid;
+        if (getSectionTop(el, sections[mid] as HTMLElement) <= probeTop) lo = mid;
         else hi = mid - 1;
       }
       const current = Number((sections[lo] as HTMLElement).dataset.turn) || 1;
@@ -713,60 +795,93 @@ export function ChatPanel() {
         setActiveTurn(current);
       }
     });
-  }, []);
+  }, [syncLatestNavState]);
 
-  // Snap to the latest turn every time Q&A becomes visible or conversation changes.
+  // Snap to the start of the latest turn (or bottom while streaming) ONLY when Q&A opens or conversation changes.
   // 从子会话退出来时例外：回到进去之前的位置。
   useLayoutEffect(() => {
     if (!chatVisible) return;
     const el = listRef.current;
+    smoothNavRef.current = null;
     if (el && backScrollRef.current !== null) {
-      el.scrollTop = backScrollRef.current;
-      backScrollRef.current = null;
+      const target = backScrollRef.current;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      programmaticScrollRef.current = true;
+      el.scrollTop = target;
       prevScrollTopRef.current = el.scrollTop;
-      stickToBottomRef.current = isNearBottom(el);
-      onListScroll();
+      pinnedAnchorTopRef.current = el.scrollTop;
+      pinModeRef.current = 'none';
+      stickToBottomRef.current = false;
+      // Keep pending back-scroll if parent content hasn't finished expanding yet
+      if (maxScroll >= target - 2) backScrollRef.current = null;
+      syncLatestNavState(el);
       return;
     }
-    stickToBottomRef.current = true;
-    const needsBottomSync = !isAtBottomRef.current;
-    isAtBottomRef.current = true;
+    pinModeRef.current = busyRef.current ? 'bottom' : 'latest-start';
+    stickToBottomRef.current = pinModeRef.current === 'bottom';
     snapToLatest();
     const raf = requestAnimationFrame(() => {
-      if (!stickToBottomRef.current) return;
-      if (needsBottomSync) setIsAtBottom(true);
+      if (pinModeRef.current === 'none') return;
       snapToLatest();
     });
     return () => cancelAnimationFrame(raf);
-  }, [chatVisible, chatScope, snapToLatest, onListScroll]);
+  }, [chatVisible, chatScope, snapToLatest, syncLatestNavState]);
 
-  const pinBottomOnly = useCallback(() => {
+  const pinActiveTarget = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (el.scrollTop >= maxScroll - 1) return;
-    programmaticScrollRef.current = true;
-    el.scrollTop = maxScroll;
-    prevScrollTopRef.current = maxScroll;
-  }, []);
+    if (backScrollRef.current !== null) {
+      const target = backScrollRef.current;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - target) >= 1) {
+        programmaticScrollRef.current = true;
+        el.scrollTop = target;
+        prevScrollTopRef.current = el.scrollTop;
+        pinnedAnchorTopRef.current = el.scrollTop;
+      }
+      if (maxScroll >= target - 2) backScrollRef.current = null;
+      syncLatestNavState(el);
+      return;
+    }
+    if (pinModeRef.current === 'none') {
+      syncLatestNavState(el);
+      return;
+    }
+    const targetTop = pinModeRef.current === 'bottom' ? Math.max(0, el.scrollHeight - el.clientHeight) : getLatestTurnTop(el);
+    if (Math.abs(el.scrollTop - targetTop) >= 1) {
+      programmaticScrollRef.current = true;
+      el.scrollTop = targetTop;
+      pinnedAnchorTopRef.current = el.scrollTop;
+      prevScrollTopRef.current = el.scrollTop;
+    }
+    syncLatestNavState(el);
+  }, [syncLatestNavState]);
 
-  // Keep pinned to the bottom as async Dexie data, lazy Markdown/KaTeX, images, or streaming expand height.
+  // Keep pinned target accurate as content OR viewport height changes (composer, drawer, async images/KaTeX).
   useEffect(() => {
     if (!chatVisible || typeof ResizeObserver === 'undefined') return;
     const inner = listInnerRef.current;
-    if (!inner) return;
+    const outer = listRef.current;
+    if (!inner && !outer) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottomRef.current) pinBottomOnly();
+      pinActiveTarget();
     });
-    ro.observe(inner);
+    if (inner) ro.observe(inner);
+    if (outer) ro.observe(outer);
     return () => ro.disconnect();
-  }, [chatVisible, pinBottomOnly]);
+  }, [chatVisible, pinActiveTarget]);
 
-  // Only follow the bottom automatically when the user has not scrolled up to read earlier turns.
+  // Keep pinned to active target on new messages; never yank user when streaming finishes.
   useEffect(() => {
-    if (!chatVisible || !stickToBottomRef.current) return;
-    snapToLatest();
-  }, [shown.length, busy, chatVisible, snapToLatest]);
+    if (!chatVisible) return;
+    if (!busy && pinModeRef.current === 'bottom') {
+      pinModeRef.current = 'none';
+      stickToBottomRef.current = false;
+      pinnedAnchorTopRef.current = null;
+    }
+    if (pinModeRef.current !== 'none') snapToLatest();
+    else if (listRef.current) syncLatestNavState(listRef.current);
+  }, [shown.length, busy, chatVisible, snapToLatest, syncLatestNavState]);
 
   useEffect(
     () => () => {
@@ -778,15 +893,30 @@ export function ChatPanel() {
     [],
   );
 
-  const scrollToBottom = useCallback((smooth = true) => {
-    const el = listRef.current;
-    if (!el) return;
-    stickToBottomRef.current = true;
-    isAtBottomRef.current = true;
-    setIsAtBottom(true);
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
-    prevScrollTopRef.current = el.scrollHeight;
-  }, []);
+  const scrollToLatestStart = useCallback(
+    (smooth = true) => {
+      const latest = turns.at(-1);
+      if (latest && collapsed[latest.key]) {
+        setCollapsed((c) => ({ ...c, [latest.key]: false }));
+      }
+      requestAnimationFrame(() => {
+        const el = listRef.current;
+        if (!el) return;
+        const targetTop = getLatestTurnTop(el);
+        pinModeRef.current = 'latest-start';
+        stickToBottomRef.current = false;
+        pinnedAnchorTopRef.current = targetTop;
+        smoothNavRef.current = smooth ? { targetTop, until: Date.now() + 900 } : null;
+        prevScrollTopRef.current = targetTop;
+        if (latest) {
+          activeTurnRef.current = latest.turnNumber;
+          setActiveTurn(latest.turnNumber);
+        }
+        el.scrollTo({ top: targetTop, behavior: smooth ? 'smooth' : 'auto' });
+      });
+    },
+    [turns, collapsed],
+  );
 
   const toggleCollapseTurn = useCallback((key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] })), []);
   const toggleCollapseAll = () => setCollapsed((c) => ({ ...c, ...Object.fromEntries(turns.map((t) => [t.key, !allCollapsed])) }));
@@ -797,9 +927,10 @@ export function ChatPanel() {
       if (!target) return;
       setCollapsed((c) => (c[target.key] ? { ...c, [target.key]: false } : c));
       if (closeDrawer) setNavOpen(false);
+      smoothNavRef.current = null;
+      pinModeRef.current = 'none';
+      pinnedAnchorTopRef.current = null;
       stickToBottomRef.current = false;
-      isAtBottomRef.current = false;
-      setIsAtBottom(false);
       activeTurnRef.current = turnNumber;
       setActiveTurn(turnNumber);
       setFlashTurn(turnNumber);
@@ -809,8 +940,8 @@ export function ChatPanel() {
         const el = listRef.current;
         const sec = el?.querySelector<HTMLElement>(`[data-turn="${turnNumber}"]`);
         if (!el || !sec) return;
-        const top = Math.max(0, sec.offsetTop - 8);
-        prevScrollTopRef.current = top;
+        const top = Math.max(0, getSectionTop(el, sec) - 8);
+        smoothNavRef.current = { targetTop: top, until: Date.now() + 900 };
         el.scrollTo({ top, behavior: 'smooth' });
       });
     },
@@ -955,9 +1086,8 @@ export function ChatPanel() {
     let out = '';
     let requestHasImages = attached.length > 0;
     let usedPaperMode: ChatContextTrace['paperMode'] = 'none';
+    pinModeRef.current = 'bottom';
     stickToBottomRef.current = true;
-    isAtBottomRef.current = true;
-    setIsAtBottom(true);
     channel.set('');
     setStage(effectiveCtxMode !== 'none' ? 'context' : 'waiting');
     if (!overrideImages) setPendingImages([]);
@@ -1147,7 +1277,7 @@ export function ChatPanel() {
   }, [pinnedDraft]);
 
   const displayActiveTurn = Math.min(Math.max(1, activeTurn), Math.max(1, turns.length));
-  const showFloatNav = turns.length >= 2 || (!isAtBottom && turns.length > 0);
+  const showFloatNav = turns.length >= 2 || (latestNavState !== 'at' && turns.length > 0);
   const coveredCount = chat?.memoryCoveredCount ?? 0;
   const canCompact = useMemo(
     () => evaluateCompactionPlan(messages, coveredCount, { mode: chatCompactionMode, manual: true }).shouldCompact,
@@ -1342,7 +1472,16 @@ export function ChatPanel() {
       )}
 
       <div className="chat">
-        <div className="panel-body scroll" ref={listRef} onScroll={onListScroll} onMouseUp={() => setTimeout(captureChatSelection, 0)}>
+        <div
+          className="panel-body scroll"
+          ref={listRef}
+          onScroll={onListScroll}
+          onWheel={cancelAutoScroll}
+          onTouchStart={cancelAutoScroll}
+          onPointerDown={cancelAutoScroll}
+          onKeyDown={cancelAutoScroll}
+          onMouseUp={() => setTimeout(captureChatSelection, 0)}
+        >
           <div ref={listInnerRef}>
             {shown.length === 0 && !busy && (
               <div className="empty">
@@ -1390,9 +1529,14 @@ export function ChatPanel() {
                 </button>
               </>
             )}
-            {!isAtBottom && (
-              <button type="button" className="btn quiet sm" onClick={() => scrollToBottom(true)}>
-                {busy ? '正在回答' : '回到最新'}
+            {latestNavState !== 'at' && (
+              <button
+                type="button"
+                className="btn quiet sm"
+                data-tip="回到最新一轮问答开头"
+                onClick={() => scrollToLatestStart(true)}
+              >
+                {busy && latestNavState === 'above' ? '正在回答' : '回到最新'}
               </button>
             )}
           </div>

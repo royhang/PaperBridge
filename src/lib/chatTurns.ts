@@ -130,3 +130,24 @@ export function resolveStickToBottom(opts: {
   if (!opts.prevStick) return false;
   return opts.scrollTop >= opts.prevScrollTop - 2;
 }
+
+/** Compute scrollTop for the start of the latest Q&A turn, clamped to scrollable bounds. */
+export function computeLatestTurnTop(opts: {
+  latestTurnOffsetTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  margin?: number;
+}): number {
+  const maxScroll = Math.max(0, opts.scrollHeight - opts.clientHeight);
+  const desired = Math.max(0, opts.latestTurnOffsetTop - (opts.margin ?? 8));
+  return Math.min(desired, maxScroll);
+}
+
+/** True when the scroll container is already positioned near the start of the latest Q&A turn. */
+export function isNearLatestTurnStart(opts: {
+  scrollTop: number;
+  latestTurnTop: number;
+  threshold?: number;
+}): boolean {
+  return Math.abs(opts.scrollTop - opts.latestTurnTop) <= (opts.threshold ?? 48);
+}
